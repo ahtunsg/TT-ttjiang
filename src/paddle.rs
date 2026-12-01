@@ -277,8 +277,8 @@ impl PaddleOcr {
         let classes = shape.last().copied().unwrap_or(0) as usize;
         if classes != self.dict.len() || self.dict.len() != EXPECTED_CLASSES {
             return Err(format!(
-                "OCR 模型与字典不是 4.3 的那一套（模型输出 {} 类，keys.txt 对应 {} 类）。\n\
-                 请解压 4.3 完整包，用里面的 det.onnx、rec.onnx、keys.txt 三个文件\n\
+                "OCR 模型与字典不是 4.3 / 4.4 的那一套（模型输出 {} 类，keys.txt 对应 {} 类）。\n\
+                 请解压 4.4 完整包，用里面的 det.onnx、rec.onnx、keys.txt 三个文件\n\
                  整体替换 ocr 目录，不要只覆盖 TT酱.exe。",
                 classes, self.dict.len()
             ));
