@@ -687,29 +687,13 @@ impl Image {
     /// hands back straight alpha, so the multiply happens while copying.
     pub fn blend_onto(&self, dc: win::HDC, x: i32, y: i32) {
         if self.w <= 0 || self.h <= 0 || dc.is_null() { return; }
-        unsafe {
-            let mem = win::CreateCompatibleDC(dc);
-            if mem.is_null() { return; }
-            let bi = win::BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<win::BITMAPINFOHEADER>() as u32,
-                biWidth: self.w,
-                biHeight: -self.h, // top-down, same row order as our buffer
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: 0,
-                biSizeImage: 0,
-                biXPelsPerMeter: 0,
-                biYPelsPerMeter: 0,
-                biClrUsed: 0,
-                biClrImportant: 0,
-            };
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let hbm = win::CreateDIBSection(mem, &bi, 0, &mut bits, std::ptr::null_mut(), 0);
-            if hbm.is_null() || bits.is_null() {
-                win::DeleteDC(mem);
-                return;
-            }
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, self.data.len());
+        // A tile paints dozens of icons per hover frame. The DC and DIB used
+        // to be created and destroyed for each one; reuse a surface per (w,h)
+        // on this thread instead. Alpha premultiplication stays per call: the
+        // source pixels can change without the size changing, and caching by
+        // content would add an unbounded map for a handful of multiplies.
+        win::with_icon_surface(dc, self.w, self.h, |mem, bits| unsafe {
+            let dst = std::slice::from_raw_parts_mut(bits, self.data.len());
             for (s, d) in self.data.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
                 let a = s[3] as u32;
                 d[0] = ((s[0] as u32 * a + 127) / 255) as u8;
@@ -717,7 +701,6 @@ impl Image {
                 d[2] = ((s[2] as u32 * a + 127) / 255) as u8;
                 d[3] = s[3];
             }
-            let old = win::SelectObject(mem, hbm);
             let bf = win::BLENDFUNCTION {
                 BlendOp: 0,          // AC_SRC_OVER
                 BlendFlags: 0,
@@ -725,19 +708,16 @@ impl Image {
                 AlphaFormat: 1,      // AC_SRC_ALPHA
             };
             win::AlphaBlend(dc, x, y, self.w, self.h, mem, 0, 0, self.w, self.h, bf);
-            win::SelectObject(mem, old);
-            win::DeleteObject(hbm);
-            win::DeleteDC(mem);
-        }
+        });
     }
 }
 
 // ---- shortcut icons ------------------------------------------------------
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Image>>>> = OnceLock::new();
+static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<Arc<Image>>>>> = OnceLock::new();
 
 /// Turn a config `path` into something the shell can read.
 ///
@@ -856,7 +836,7 @@ fn clamp8(v: f32) -> u8 {
     }
 }
 
-pub fn icon_for_path(raw: &str, size: i32) -> Option<Image> {
+pub fn icon_for_path(raw: &str, size: i32) -> Option<Arc<Image>> {
     // The size is part of the key: the icon box follows the panel, which follows
     // the monitor DPI, and a bitmap scaled for the old size would come back
     // stale after the window moves to a display with a different scale.
@@ -869,14 +849,14 @@ pub fn icon_for_path(raw: &str, size: i32) -> Option<Image> {
 /// Every tile paints on each repaint, and the panel repaints in full on each
 /// hover change, so an uncached icon means decoding the same file dozens of
 /// times a second.
-fn cached_icon(key: String, load: impl FnOnce() -> Option<Image>) -> Option<Image> {
+fn cached_icon(key: String, load: impl FnOnce() -> Option<Image>) -> Option<Arc<Image>> {
     let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(m) = cache.lock() {
         if let Some(hit) = m.get(&key) {
             return hit.clone();
         }
     }
-    let img = load();
+    let img = load().map(Arc::new);
     if let Ok(mut m) = cache.lock() {
         m.insert(key, img.clone());
     }
@@ -1014,9 +994,9 @@ pub fn icon_source_report(raw: &str, size: i32) -> String {
 /// Use a picture file as a tile icon, bypassing the target's own icon.
 ///
 /// This is how a web link gets a real site logo: the launcher cannot read one
-/// out of a browser's cache (see `profile::md5_hex`), so the user points the
+/// out of a browser's cache, so the user points the
 /// tile's `icon` at a `.png`/`.ico` they saved themselves.
-pub fn icon_from_image_file(path: &str, size: i32) -> Option<Image> {
+pub fn icon_from_image_file(path: &str, size: i32) -> Option<Arc<Image>> {
     cached_icon(format!("file\u{1}{}\u{1}{}\u{1}{}", size, file_stamp(path), path),
         || load_custom_icon(path, size))
 }
@@ -1124,9 +1104,28 @@ fn extract_icon_frames(path: &str, size: i32) -> Option<Image> {
     None
 }
 
+/// Encode an image as PNG through the GDI+ encoder already loaded above.
+/// Returns false when GDI+ is unavailable so callers can keep their fallback.
+pub fn save_png_file(img: &Image, path: &str) -> bool {
+    if img.w <= 0 || img.h <= 0 { return false; }
+    let g = match Gdi::get() { Some(g) => g, None => return false };
+    let save = match g.save_file { Some(f) => f, None => return false };
+    unsafe {
+        let mut bmp: *mut c_void = std::ptr::null_mut();
+        let st = (g.create_bmp)(img.w, img.h, img.w * 4, PIXEL_FORMAT_32BPP_RGB,
+            img.data.as_ptr() as *mut u8, &mut bmp);
+        if st != 0 || bmp.is_null() { return false; }
+        let wp = win::wide(path);
+        let ok = (save)(bmp, wp.as_ptr(), &PNG_ENCODER, std::ptr::null()) == 0;
+        (g.dispose_image)(bmp);
+        ok
+    }
+}
+
 // ---- GDI+ flat API, loaded dynamically so no import library is needed ----
 
 const PIXEL_FORMAT_32BPP_ARGB: i32 = 0x0026_200A;
+const PIXEL_FORMAT_32BPP_RGB: i32 = 0x000E_200A;
 const INTERP_HIGH_QUALITY_BILINEAR: i32 = 6;
 const PIXEL_OFFSET_HIGH_QUALITY: i32 = 2;
 const COMPOSITING_SOURCE_COPY: i32 = 1;
@@ -1181,6 +1180,14 @@ type GetDimFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
 type GetDCFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
 type ReleaseDCFn = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
 type FromHIconFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32;
+type SaveFileFn = unsafe extern "system" fn(*mut c_void, *const u16, *const Guid, *const c_void) -> i32;
+
+#[repr(C)]
+struct Guid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+const PNG_ENCODER: Guid = Guid {
+    data1: 0x557c_f406, data2: 0x1a04, data3: 0x11d3,
+    data4: [0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e],
+};
 
 struct Gdi {
     // Optional: a missing file-loader must never break the OCR resampler.
@@ -1200,6 +1207,7 @@ struct Gdi {
     unlock_bits: UnlockBitsFn,
     dispose_image: DisposeFn,
     delete_graphics: DisposeFn,
+    save_file: Option<SaveFileFn>,
 }
 
 static GDI: OnceLock<Option<Gdi>> = OnceLock::new();
@@ -1255,6 +1263,7 @@ unsafe fn load_gdi() -> Option<Gdi> {
         unlock_bits: sym(m, b"GdipBitmapUnlockBits\0")?,
         dispose_image: sym(m, b"GdipDisposeImage\0")?,
         delete_graphics: sym(m, b"GdipDeleteGraphics\0")?,
+        save_file: sym(m, b"GdipSaveImageToFile\0"),
     })
 }
 
@@ -1284,6 +1293,25 @@ mod tests {
         for p in out.data.chunks_exact(4) {
             assert_eq!(p[0], 200);
             assert!(p[3] == 0xFF);
+        }
+    }
+
+    #[test]
+    fn every_image_keeps_the_stride_that_blend_onto_writes() {
+        // blend_onto reuses one DIB per (w, h) and copies exactly data.len()
+        // bytes into it. A constructor producing a different stride would
+        // either leave stale pixels on the surface or write past its end.
+        let src = solid(7, 5, 128);
+        let cases = [
+            src.clone(),
+            Image::new(3, 11),
+            Image::from_bgra(4, 6, vec![0u8; 4 * 6 * 4]),
+            src.crop(Rect::new(2, 1, 3, 3)),
+            src.scaled_lanczos(13, 9).unwrap(),
+            src.scaled_bicubic(13, 9).unwrap(),
+        ];
+        for im in cases {
+            assert_eq!(im.data.len(), (im.w as usize) * (im.h as usize) * 4);
         }
     }
 
