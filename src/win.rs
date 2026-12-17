@@ -3,6 +3,7 @@
 // which keeps the deployment contract identical to the old net48 build
 #![allow(non_snake_case)]
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs::OpenOptions;
@@ -37,6 +38,19 @@ pub struct POINT { pub x: i32, pub y: i32 }
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct RECT { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SystemTime {
+    pub wYear: u16,
+    pub wMonth: u16,
+    pub wDayOfWeek: u16,
+    pub wDay: u16,
+    pub wHour: u16,
+    pub wMinute: u16,
+    pub wSecond: u16,
+    pub wMilliseconds: u16,
+}
 
 /// Answer for WM_GETMINMAXINFO. Reporting the same value for the min and max
 /// tracking size is how a window that must not be resized (Aero Snap included)
@@ -272,6 +286,9 @@ pub const WM_CHAR: u32 = 0x0102;
 pub const WM_SYSKEYDOWN: u32 = 0x0104;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_SYSCOMMAND: u32 = 0x0112;
+pub const WM_ACTIVATE: u32 = 0x0006;
+/// Low word of WM_ACTIVATE's wParam when the window is losing activation.
+pub const WA_INACTIVE: u32 = 0;
 pub const WM_GETMINMAXINFO: u32 = 0x0024;
 /// Low four bits of the wParam are reserved by the system; mask them off
 /// before comparing a system command.
@@ -381,11 +398,27 @@ extern "system" {
     pub fn GetCurrentThreadId() -> u32;
     pub fn CreateDirectoryW(path: *const u16, attrs: *mut c_void) -> i32;
     pub fn GetFileAttributesW(path: *const u16) -> u32;
+    pub fn FileTimeToLocalFileTime(file: *const i64, local: *mut i64) -> i32;
+    pub fn FileTimeToSystemTime(local: *const i64, st: *mut SystemTime) -> i32;
     pub fn CreateProcessW(
         app: *const u16, cmd: *mut u16, pa: *mut c_void, ta: *mut c_void,
         inherit: i32, flags: u32, env: *mut c_void, dir: *const u16,
         si: *mut c_void, pi: *mut c_void,
     ) -> i32;
+}
+
+/// FILETIME (100ns ticks since 1601) to local "yyyy-MM-dd HH:mm".
+/// Search metadata is decorated on the query thread, so this must stay
+/// allocation-light and must not depend on a crate or on the UI thread.
+pub fn format_file_time(ft: i64) -> Option<String> {
+    let mut local = 0i64;
+    let mut st = SystemTime::default();
+    unsafe {
+        if FileTimeToLocalFileTime(&ft, &mut local) == 0 { return None; }
+        if FileTimeToSystemTime(&local, &mut st) == 0 { return None; }
+    }
+    Some(format!("{:04}-{:02}-{:02} {:02}:{:02}",
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute))
 }
 
 #[link(name = "user32")]
@@ -900,4 +933,125 @@ pub fn font(size: i32, bold: bool) -> HFONT {
         m.insert((size, bold), h as isize);
     }
     h
+}
+
+/// Solid brushes and dash pens, cached like fonts. `fill_box`/`round_box`
+/// create one of each per call, and a single hover repaint runs them across
+/// the whole board — the palette is fixed, so the handles can be reused.
+/// Callers must not delete what these return.
+pub fn solid_brush(color: u32) -> HBRUSH {
+    static BRUSHES: OnceLock<Mutex<HashMap<u32, isize>>> = OnceLock::new();
+    let cache = BRUSHES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(m) = cache.lock() {
+        if let Some(h) = m.get(&color) { return *h as HBRUSH; }
+    }
+    let h = unsafe { CreateSolidBrush(color) };
+    if let Ok(mut m) = cache.lock() {
+        m.insert(color, h as isize);
+    }
+    h
+}
+
+fn cached_pen(style: i32, color: u32) -> HPEN {
+    static PENS: OnceLock<Mutex<HashMap<(i32, u32), isize>>> = OnceLock::new();
+    let cache = PENS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(m) = cache.lock() {
+        if let Some(h) = m.get(&(style, color)) { return *h as HPEN; }
+    }
+    let h = unsafe { CreatePen(style, 1, color) };
+    if let Ok(mut m) = cache.lock() {
+        m.insert((style, color), h as isize);
+    }
+    h
+}
+
+/// Solid and dashed pens, keyed by (style, colour). Like the brushes above,
+/// callers must not delete these handles.
+pub fn solid_pen(color: u32) -> HPEN { cached_pen(0, color) }
+pub fn dash_pen(color: u32) -> HPEN { cached_pen(1, color) }
+
+/// A reusable 32bpp top-down DIB, one per (width, height) per thread.
+///
+/// The panel and each icon used to create and destroy a compatible DC plus a
+/// DIB section on every paint. Keeping them per thread avoids both GDI object
+/// allocations and any cross-thread DC sharing. The buffer stays valid until
+/// the process exits; callers only borrow `dc` and `bits` inside the closure.
+pub struct PaintSurface {
+    dc: HDC,
+    bmp: HGDIOBJ,
+    old: HGDIOBJ,
+    pub bits: *mut u8,
+    pub w: i32,
+    pub h: i32,
+}
+
+impl PaintSurface {
+    /// `template` supplies the pixel format; a screen DC works for both the
+    /// window buffer and the icons. Returns None only on GDI failure.
+    pub unsafe fn new(template: HDC, w: i32, h: i32) -> Option<PaintSurface> {
+        if w <= 0 || h <= 0 { return None; }
+        let dc = CreateCompatibleDC(template);
+        if dc.is_null() { return None; }
+        let mut bmi: BITMAPINFOHEADER = std::mem::zeroed();
+        bmi.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.biWidth = w;
+        bmi.biHeight = -h; // top-down, same row order as our BGRA buffers
+        bmi.biPlanes = 1;
+        bmi.biBitCount = 32;
+        bmi.biCompression = 0;
+        let mut bits: *mut c_void = std::ptr::null_mut();
+        let bmp = CreateDIBSection(dc, &bmi, 0, &mut bits, std::ptr::null_mut(), 0);
+        if bmp.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, bmp);
+        Some(PaintSurface { dc, bmp, old, bits: bits as *mut u8, w, h })
+    }
+
+    pub fn dc(&self) -> HDC { self.dc }
+}
+
+impl Drop for PaintSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.old.is_null() { SelectObject(self.dc, self.old); }
+            if !self.bmp.is_null() { DeleteObject(self.bmp); }
+            if !self.dc.is_null() { DeleteDC(self.dc); }
+        }
+    }
+}
+
+thread_local! {
+    /// The panel buffer is one fixed size per session; the icon surfaces vary
+    /// with DPI and custom-image size, hence a small map.
+    static PANEL_SURFACE: RefCell<Option<PaintSurface>> = RefCell::new(None);
+    static ICON_SURFACES: RefCell<HashMap<(i32, i32), PaintSurface>> = RefCell::new(HashMap::new());
+}
+
+/// Borrow the panel's double-buffer, recreating it only when the client size
+/// changes. The closure owns the DC for its duration; no handle is exported.
+pub fn with_panel_surface<R>(template: HDC, w: i32, h: i32, f: impl FnOnce(HDC) -> R) -> Option<R> {
+    PANEL_SURFACE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let stale = slot.as_ref().map(|s| s.w != w || s.h != h).unwrap_or(true);
+        if stale {
+            let fresh = unsafe { PaintSurface::new(template, w, h) };
+            *slot = fresh;
+        }
+        slot.as_ref().map(|s| f(s.dc()))
+    })
+}
+
+/// Same for icon blending, keyed by pixel size.
+pub fn with_icon_surface<R>(template: HDC, w: i32, h: i32, f: impl FnOnce(HDC, *mut u8) -> R) -> Option<R> {
+    ICON_SURFACES.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if !map.contains_key(&(w, h)) {
+            if let Some(s) = unsafe { PaintSurface::new(template, w, h) } {
+                map.insert((w, h), s);
+            }
+        }
+        map.get(&(w, h)).map(|s| f(s.dc(), s.bits))
+    })
 }
