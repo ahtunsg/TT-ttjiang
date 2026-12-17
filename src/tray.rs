@@ -175,7 +175,7 @@ pub fn menu_anchor(hwnd: win::HWND) -> (i32, i32, u32) {
 }
 
 /// Returns the selected command id, or 0 when dismissed.
-pub fn show_menu(hwnd: win::HWND, hotkey_text: &str, autostart: bool) -> i32 {
+pub fn show_menu(hwnd: win::HWND, hotkey_text: &str, autostart: bool, hide_on_blur: bool) -> i32 {
     unsafe {
         let menu = win::CreatePopupMenu();
         if menu.is_null() { return 0; }
@@ -192,6 +192,8 @@ pub fn show_menu(hwnd: win::HWND, hotkey_text: &str, autostart: bool) -> i32 {
         win::AppendMenuW(menu, win::MF_SEPARATOR, 0, std::ptr::null());
         let t = win::wide("开机自动启动");
         win::AppendMenuW(menu, win::MF_STRING | if autostart { win::MF_CHECKED } else { 0 }, 8, t.as_ptr());
+        let t = win::wide("失去焦点时收起面板");
+        win::AppendMenuW(menu, win::MF_STRING | if hide_on_blur { win::MF_CHECKED } else { 0 }, 12, t.as_ptr());
         win::AppendMenuW(menu, win::MF_SEPARATOR, 0, std::ptr::null());
         let t = win::wide("关于 TT酱…");
         win::AppendMenuW(menu, win::MF_STRING, 11, t.as_ptr());
