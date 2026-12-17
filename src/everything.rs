@@ -12,6 +12,7 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::win;
 
@@ -154,9 +155,60 @@ fn split_query(q: &str) -> Vec<String> {
     out
 }
 
+/// A result row. es.exe only prints paths; the two display columns are read
+/// from disk the first time a row is painted (or inspected), so a 200-row hit
+/// list does not stat 200 files when only about eight are visible. A file that
+/// vanished after indexing still opens, it just shows blank metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileHit {
+    pub path: String,
+    meta: OnceLock<(String, String)>,
+}
+
+impl FileHit {
+    pub fn new(path: String) -> FileHit {
+        FileHit { path, meta: OnceLock::new() }
+    }
+
+    pub fn set_meta(&self, kind: String, modified: String) {
+        let _ = self.meta.set((kind, modified));
+    }
+
+    fn meta(&self) -> &(String, String) {
+        self.meta.get_or_init(|| meta_for(&self.path))
+    }
+
+    pub fn kind(&self) -> &str { &self.meta().0 }
+    pub fn modified(&self) -> &str { &self.meta().1 }
+}
+
 pub struct SearchOutcome {
-    pub paths: Vec<String>,
+    pub hits: Vec<FileHit>,
     pub error: Option<String>,
+}
+
+fn meta_for(path: &str) -> (String, String) {
+    match std::fs::metadata(path) {
+        Ok(md) => {
+            let kind = if md.is_dir() {
+                "文件夹".to_string()
+            } else {
+                Path::new(path).extension()
+                    .map(|e| e.to_string_lossy().to_uppercase())
+                    .unwrap_or_default()
+            };
+            let modified = md.modified().ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| {
+                    // FILETIME counts 100ns ticks from 1601; Unix counts
+                    // seconds from 1970. The offset is 11,644,473,600s.
+                    win::format_file_time((d.as_secs() as i64 + 11_644_473_600) * 10_000_000)
+                })
+                .unwrap_or_default();
+            (kind, modified)
+        }
+        Err(_) => (String::new(), String::new()),
+    }
 }
 
 /// Query the private instance through es.exe. Uses -viewport-count (NOT -n),
@@ -164,18 +216,18 @@ pub struct SearchOutcome {
 pub fn query(text: &str, opts: SearchOptions) -> SearchOutcome {
     let words = split_query(text);
     if words.is_empty() {
-        return SearchOutcome { paths: Vec::new(), error: None };
+        return SearchOutcome { hits: Vec::new(), error: None };
     }
     let es = match tool("es.exe") {
         Some(p) => p,
         None => return SearchOutcome {
-            paths: Vec::new(),
+            hits: Vec::new(),
             error: Some("内置搜索组件缺失，请重新解压完整的 TT酱 压缩包".into()),
         },
     };
     if !is_client_running() {
         if let Err(e) = start_client() {
-            return SearchOutcome { paths: Vec::new(), error: Some(client_hint(&e)) };
+            return SearchOutcome { hits: Vec::new(), error: Some(client_hint(&e)) };
         }
         // Give the private instance a moment to open its IPC pipe.
         let mut ready = false;
@@ -185,7 +237,7 @@ pub fn query(text: &str, opts: SearchOptions) -> SearchOutcome {
         }
         if !ready {
             return SearchOutcome {
-                paths: Vec::new(),
+                hits: Vec::new(),
                 error: Some("内置搜索实例没有启动，请打开设置安装索引服务后重试。".into()),
             };
         }
@@ -211,7 +263,7 @@ pub fn query(text: &str, opts: SearchOptions) -> SearchOutcome {
     let output = match cmd.output() {
         Ok(o) => o,
         Err(e) => return SearchOutcome {
-            paths: Vec::new(), error: Some(format!("搜索组件无法启动：{}", e)),
+            hits: Vec::new(), error: Some(format!("搜索组件无法启动：{}", e)),
         },
     };
     let text_out = decode(&output.stdout);
@@ -226,9 +278,9 @@ pub fn query(text: &str, opts: SearchOptions) -> SearchOutcome {
     }
     if paths.is_empty() && !output.status.success() {
         let err = decode(&output.stderr);
-        return SearchOutcome { paths, error: Some(map_error(&err)) };
+        return SearchOutcome { hits: Vec::new(), error: Some(map_error(&err)) };
     }
-    SearchOutcome { paths, error: None }
+    SearchOutcome { hits: paths.into_iter().map(FileHit::new).collect(), error: None }
 }
 
 fn client_hint(reason: &str) -> String {
