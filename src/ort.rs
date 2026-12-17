@@ -366,8 +366,15 @@ impl Session {
     }
 
     /// 对应 Ort.Session.Run(float[] data, long[] shape, out long[] outputShape)：
-    /// 单个 float 输入，返回第一份输出张量的数据拷贝与 shape。
-    pub fn run(&self, data: Vec<f32>, shape: &[i64]) -> Result<(Vec<f32>, Vec<i64>), String> {
+    /// 单个 float 输入；输出张量只在 `read` 回调期间有效，由调用方在回调里
+    /// 直接完成解码（det 的 extract_boxes / rec 的 CTC argmax），不再把整块
+    /// [1, T, 6906] 输出拷成 Vec。
+    ///
+    /// 借用输入而不是收 Vec：CreateTensorWithDataAsOrtValue 把外部缓冲区
+    /// 直接交给 ORT，OrtRun 是同步调用，返回前 RunGuard 就释放了 value，
+    /// ORT 不会在返回后持有这块内存。
+    pub fn run<R>(&self, data: &[f32], shape: &[i64],
+                  read: impl FnOnce(&[f32], &[i64]) -> R) -> Result<R, String> {
         let s = ort_state()?;
         unsafe {
             // Ort.Session.Run 的 finally 等价物：无论成功失败都释放 info/outputValue/inputValue。
@@ -433,12 +440,13 @@ impl Session {
             let mut raw: *mut c_void = std::ptr::null_mut();
             let st = (s.get_tensor_data)(guard.output_value, &mut raw);
             check_status(s, st)?;
-            let out = if raw.is_null() || total == 0 {
-                Vec::new()
+            let out: &[f32] = if raw.is_null() || total == 0 {
+                &[]
             } else {
-                std::slice::from_raw_parts(raw as *const f32, total).to_vec()
+                std::slice::from_raw_parts(raw as *const f32, total)
             };
-            Ok((out, dims)) // guard 在此 drop，释放 info/outputValue/inputValue
+            let result = read(out, &dims);
+            Ok(result) // guard 在此 drop，释放 info/outputValue/inputValue
         }
     }
 }
