@@ -22,8 +22,9 @@
 //   * C# OcrWord.X/Y/W/H 是 double，而约定 types.rs 是 f32 —— 写入时做 as f32。
 //   * result.text 调用 crate::layout::to_plain_text（签名固定，直接引用，不自行实现排版）。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::image::Image;
 use crate::ort;
@@ -243,6 +244,53 @@ fn load_dictionary(path: &str) -> Result<Vec<Vec<u16>>, String> {
 
 // ---- PaddleOcr 对外接口 ------------------------------------------------------
 
+struct Task {
+    eng: *const PaddleOcr,
+    job: *const RecJob,
+    out: *mut Option<Vec<RecognisedChar>>,
+}
+unsafe impl Send for Task {}
+
+struct RecPool {
+    state: Mutex<PoolState>,
+    cv: Condvar,
+}
+struct PoolState {
+    q: VecDeque<Task>,
+    pending: usize,
+}
+
+/// Persistent workers: one OCR frame used to spawn and join up to four OS
+/// threads. They stay alive and take queued jobs; `pending` lets the caller
+/// wait for exactly the batch it submitted.
+fn rec_pool(workers: usize) -> Arc<RecPool> {
+    static POOL: OnceLock<Arc<RecPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = Arc::new(RecPool {
+            state: Mutex::new(PoolState { q: VecDeque::new(), pending: 0 }),
+            cv: Condvar::new(),
+        });
+        for _ in 0..workers {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || loop {
+                let task = {
+                    let mut st = match pool.state.lock() { Ok(g) => g, Err(e) => e.into_inner() };
+                    loop {
+                        if let Some(t) = st.q.pop_front() { break t; }
+                        st = match pool.cv.wait(st) { Ok(g) => g, Err(e) => e.into_inner() };
+                    }
+                };
+                let out = unsafe { (&*task.eng).run_job(&*task.job) };
+                unsafe { *task.out = Some(out); }
+                let mut st = match pool.state.lock() { Ok(g) => g, Err(e) => e.into_inner() };
+                st.pending -= 1;
+                if st.pending == 0 { pool.cv.notify_all(); }
+            });
+        }
+        pool
+    }).clone()
+}
+
 impl PaddleOcr {
     /// 对应 PaddleOcrEngine.EnsureReady：目录校验 → Ort.EnsureLoaded → 字典 →
     /// det(4 线程) / rec(2 线程) 两个 Session。
@@ -272,13 +320,13 @@ impl PaddleOcr {
     /// CTC 都会按错的下标取字，所以加载时跑一次最小推理直接核对。
     fn verify_model_dict(&self) -> Result<(), String> {
         let probe = vec![0f32; 3 * (REC_HEIGHT as usize) * 16];
-        let (_, shape) = self.rec.run(probe, &[1, 3, REC_HEIGHT as i64, 16])
+        let shape = self.rec.run(&probe, &[1, 3, REC_HEIGHT as i64, 16], |_, shape| shape.to_vec())
             .map_err(|e| format!("OCR 识别模型无法初始化：{}", e))?;
         let classes = shape.last().copied().unwrap_or(0) as usize;
         if classes != self.dict.len() || self.dict.len() != EXPECTED_CLASSES {
             return Err(format!(
-                "OCR 模型与字典不是 4.3 / 4.4 的那一套（模型输出 {} 类，keys.txt 对应 {} 类）。\n\
-                 请解压 4.4 完整包，用里面的 det.onnx、rec.onnx、keys.txt 三个文件\n\
+                "OCR 模型与字典不是 4.6 的那一套（模型输出 {} 类，keys.txt 对应 {} 类）。\n\
+                 请解压 4.6 完整包，用里面的 det.onnx、rec.onnx、keys.txt 三个文件\n\
                  整体替换 ocr 目录，不要只覆盖 TT酱.exe。",
                 classes, self.dict.len()
             ));
@@ -291,8 +339,8 @@ impl PaddleOcr {
     pub fn warmup(&self) {
         let det_in = vec![0f32; 3 * 32 * 32];
         let rec_in = vec![0f32; 3 * (REC_HEIGHT as usize) * 16];
-        let _ = self.det.run(det_in, &[1, 3, 32, 32]);
-        let _ = self.rec.run(rec_in, &[1, 3, REC_HEIGHT as i64, 16]);
+        let _ = self.det.run(&det_in, &[1, 3, 32, 32], |_, _| ());
+        let _ = self.rec.run(&rec_in, &[1, 3, REC_HEIGHT as i64, 16], |_, _| ());
     }
 
     /// 对应 PaddleOcrEngine.LastTiming："det=..ms rec=..ms lines=.."
@@ -377,9 +425,8 @@ impl PaddleOcr {
         }
 
         let det_start = std::time::Instant::now();
-        let (prob, dw, dh) = self.run_detector(det_probe.as_ref().unwrap_or(img))?;
+        let mut boxes = self.run_detector(det_probe.as_ref().unwrap_or(img))?;
         let det_ms = det_start.elapsed().as_millis() as i64;
-        let mut boxes = extract_boxes(&prob, dw, dh, img.w, img.h); // ExtractBoxes
         snap_to_ink(img, &gray, gray_background, &mut boxes); // SnapToInk
         sort_reading_order(&mut boxes); // SortReadingOrder
 
@@ -409,7 +456,8 @@ impl PaddleOcr {
     // ---- detection -----------------------------------------------------------
 
     /// PaddleOcrEngine.RunDetector（ToChw 改用 Image::to_chw）。
-    fn run_detector(&self, img: &Image) -> Result<(Vec<f32>, i32, i32), String> {
+    /// 概率图只在 ORT 输出有效期内解码成框，不再整块复制出来。
+    fn run_detector(&self, img: &Image) -> Result<Vec<DetBox>, String> {
         // Same rule as PaddleOcr.cs: shrink only what exceeds DET_MAX_SIDE.
         // Upscaling small crops was tried and reverted — GDI+ bilinear blurs
         // 1px rules into glyph-height bars, and DB then merges whole rows.
@@ -425,17 +473,18 @@ impl PaddleOcr {
         let t0 = std::time::Instant::now();
         let data = img.to_chw(sw, sh, &DET_MEAN, &DET_STD); // PaddleOcr.ToChw
         let t1 = std::time::Instant::now();
-        let (prob, shape) = self.det.run(data, &[1, 3, sh as i64, sw as i64])?;
-        if std::env::var("TTJIANG_TIMING").is_ok() {
-            crate::win::log(&format!(
-                "det to_chw={}ms ort={}ms size={}x{}",
-                t1.duration_since(t0).as_millis(), t1.elapsed().as_millis(), sw, sh
-            ));
-        }
-        // outH = shape.Length >= 4 ? (int)shape[2] : sh;  outW = ...shape[3]...
-        let out_h = if shape.len() >= 4 { shape[2] as i32 } else { sh };
-        let out_w = if shape.len() >= 4 { shape[3] as i32 } else { sw };
-        Ok((prob, out_w, out_h))
+        self.det.run(&data, &[1, 3, sh as i64, sw as i64], |prob, shape| {
+            if timing_enabled() {
+                crate::win::log(&format!(
+                    "det to_chw={}ms ort={}ms size={}x{}",
+                    t1.duration_since(t0).as_millis(), t1.elapsed().as_millis(), sw, sh
+                ));
+            }
+            // outH = shape.Length >= 4 ? (int)shape[2] : sh;  outW = ...shape[3]...
+            let out_h = if shape.len() >= 4 { shape[2] as i32 } else { sh };
+            let out_w = if shape.len() >= 4 { shape[3] as i32 } else { sw };
+            extract_boxes(prob, out_w, out_h, img.w, img.h) // ExtractBoxes
+        })
     }
 }
 
@@ -613,8 +662,7 @@ fn strip_table_rules(img: &Image, gray: &[u8], bg: i32) -> Option<Image> {
     // 1-2px wide at any given row, while the whole connected run may be as
     // long as the text. Testing the total run length would refuse to erase
     // exactly the rules that cause the merge.
-    let mut out = img.clone();
-    let mut removed = 0usize;
+    let mut hits: Vec<usize> = Vec::new();
     for y in 0..hu {
         let y0 = y.saturating_sub(2);
         let y1 = (y + 2).min(hu - 1);
@@ -645,33 +693,32 @@ fn strip_table_rules(img: &Image, gray: &[u8], bg: i32) -> Option<Image> {
                 t <= 4
             };
             if hline || vline {
-                let p = i * 4;
-                out.data[p] = bg as u8;
-                out.data[p + 1] = bg as u8;
-                out.data[p + 2] = bg as u8;
-                removed += 1;
+                hits.push(i);
             }
         }
     }
-    if removed < 32 {
+    if hits.len() < 32 {
         return None;
+    }
+    let mut out = img.clone();
+    for i in hits {
+        let p = i * 4;
+        out.data[p] = bg as u8;
+        out.data[p + 1] = bg as u8;
+        out.data[p + 2] = bg as u8;
     }
     Some(out)
 }
 
 /// PaddleOcrEngine.ToGray：亮度 (B*29+G*150+R*77)>>8 与 256 直方图众数全局背景。
 fn to_gray(img: &Image) -> (Vec<u8>, i32) {
-    let w = img.w;
-    let h = img.h;
-    let mut gray = vec![0u8; (w as usize) * (h as usize)];
+    let n = (img.w.max(0) as usize) * (img.h.max(0) as usize);
+    let mut gray = vec![0u8; n];
     let mut hist = [0i32; 256];
-    for y in 0..h {
-        for x in 0..w {
-            let (b, g, r) = img.pixel(x, y); // (B, G, R)
-            let lum = (b as i32 * 29 + g as i32 * 150 + r as i32 * 77) >> 8;
-            gray[(y * w + x) as usize] = lum as u8;
-            hist[lum as usize] += 1;
-        }
+    for (i, px) in img.data.chunks_exact(4).take(n).enumerate() {
+        let lum = (px[0] as i32 * 29 + px[1] as i32 * 150 + px[2] as i32 * 77) >> 8;
+        gray[i] = lum as u8;
+        hist[lum as usize] += 1;
     }
     let mut mode: i32 = 255;
     let mut best: i32 = -1;
@@ -888,13 +935,23 @@ fn sort_reading_order(boxes: &mut Vec<DetBox>) {
 // PaddleOcr.cs: _dumpIndex（DumpTensor 的静态自增序号）
 static DUMP_INDEX: AtomicUsize = AtomicUsize::new(0);
 
+/// 诊断开关只读一次：进程启动时环境变量就定下了，但 dump_tensor 每个识别
+/// job 都会调用（一帧几十次），TTJIANG_TIMING 每次检测也调用。getenv 留在
+/// 热路径上比它保护的工作还贵。
+fn dump_dir() -> &'static Option<String> {
+    static DIR: OnceLock<Option<String>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var("TTSPRINT_DUMP").ok().filter(|d| !d.is_empty()))
+}
+
+fn timing_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TTJIANG_TIMING").is_ok())
+}
+
 /// PaddleOcrEngine.DumpTensor：TTSPRINT_DUMP=<dir> 时写出识别张量（纯诊断，
 /// 不影响推理结果）。文件 rec{index}_{width}x{height}.f32，小端 f32。
 fn dump_tensor(data: &[f32], width: i32, height: i32) {
-    let dir = match std::env::var("TTSPRINT_DUMP") {
-        Ok(d) if !d.is_empty() => d,
-        _ => return,
-    };
+    let Some(dir) = dump_dir() else { return; };
     let idx = DUMP_INDEX.fetch_add(1, Ordering::Relaxed);
     let path = std::path::Path::new(&dir).join(format!("rec{}_{}x{}.f32", idx, width, height));
     let _ = std::fs::create_dir_all(&dir);
@@ -1016,110 +1073,88 @@ impl PaddleOcr {
         if workers <= 1 {
             return jobs.iter().map(|j| self.run_job(j)).collect();
         }
-
-        // Session 里都是裸指针，不能自动推导 Sync；只在作用域线程内共享只读引用。
-        struct Shared(*const PaddleOcr);
-        unsafe impl Send for Shared {}
-        unsafe impl Sync for Shared {}
-
-        let shared = Shared(self as *const PaddleOcr);
-        let cursor = AtomicUsize::new(0);
-        let slots: Mutex<Vec<Option<Vec<RecognisedChar>>>> =
-            Mutex::new((0..n).map(|_| None).collect());
-
-        std::thread::scope(|scope| {
-            for _ in 0..workers {
-                let shared = &shared;
-                let cursor = &cursor;
-                let slots = &slots;
-                let jobs = jobs;
-                scope.spawn(move || loop {
-                    let i = cursor.fetch_add(1, Ordering::Relaxed);
-                    if i >= n { break; }
-                    let eng = unsafe { &*shared.0 };
-                    let out = eng.run_job(&jobs[i]);
-                    if let Ok(mut guard) = slots.lock() {
-                        guard[i] = Some(out);
-                    }
+        let mut slots: Vec<Option<Vec<RecognisedChar>>> = (0..n).map(|_| None).collect();
+        {
+            let pool = rec_pool(cpu.min(4));
+            let mut st = match pool.state.lock() { Ok(g) => g, Err(e) => e.into_inner() };
+            st.pending += n;
+            for i in 0..n {
+                st.q.push_back(Task {
+                    eng: self as *const PaddleOcr,
+                    job: &jobs[i] as *const RecJob,
+                    out: &mut slots[i] as *mut Option<Vec<RecognisedChar>>,
                 });
             }
-        });
-
-        match slots.into_inner() {
-            Ok(v) => v.into_iter().map(|x| x.unwrap_or_default()).collect(),
-            // Mutex poisoned (a worker panicked): degrade to serial, never
-            // let a diagnostic failure change OCR content silently.
-            Err(e) => e.into_inner().into_iter().map(|x| x.unwrap_or_default()).collect(),
+            pool.cv.notify_all();
+            while st.pending > 0 {
+                st = match pool.cv.wait(st) { Ok(g) => g, Err(e) => e.into_inner() };
+            }
         }
+        slots.into_iter().map(|x| x.unwrap_or_default()).collect()
     }
-
     /// PaddleOcrEngine.RunJob：CTC 贪心解码。
     /// spaceClass=dict.len()-1；丢弃与前帧同类 / blank /
     /// core 边缘 sliver (naturalX<Core0+2 或 >=Core1)；空格类置 pendingSpace。
     fn run_job(&self, job: &RecJob) -> Vec<RecognisedChar> {
         dump_tensor(&job.data, job.width, REC_HEIGHT);
         // C# RunJob 抛异常时由 RunJobs 捕获 → decoded[index] = null；这里返回空 Vec。
-        let (output, shape) = match self
-            .rec
-            .run(job.data.clone(), &[1, 3, REC_HEIGHT as i64, job.width as i64])
-        {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
-        let mut chars: Vec<RecognisedChar> = Vec::new();
-        let steps = if shape.len() >= 3 { shape[1] as usize } else { 0 };
-        let classes = if shape.len() >= 3 { shape[2] as usize } else { 0 };
-        if steps == 0 || classes == 0 || output.len() < steps * classes {
-            return chars;
-        }
-        let step_width = job.width as f64 / steps as f64;
-        let space_class = self.dict.len() - 1; // blank + 字典 + space，最后一类是空格
-        let mut pending_space = false;
-        let mut previous: i32 = -1;
-        for t in 0..steps {
-            let offset = t * classes;
-            let mut best = 0usize;
-            let mut best_score = output[offset];
-            for c in 1..classes {
-                let v = output[offset + c];
-                if v > best_score {
-                    best_score = v;
-                    best = c;
+        // CTC 贪心解码直接读 ORT 输出张量，不把 [1,T,classes] 整块拷成 Vec。
+        self.rec.run(&job.data, &[1, 3, REC_HEIGHT as i64, job.width as i64], |output, shape| {
+            let mut chars: Vec<RecognisedChar> = Vec::new();
+            let steps = if shape.len() >= 3 { shape[1] as usize } else { 0 };
+            let classes = if shape.len() >= 3 { shape[2] as usize } else { 0 };
+            if steps == 0 || classes == 0 || output.len() < steps * classes {
+                return chars;
+            }
+            let step_width = job.width as f64 / steps as f64;
+            let space_class = self.dict.len() - 1; // blank + 字典 + space，最后一类是空格
+            let mut pending_space = false;
+            let mut previous: i32 = -1;
+            for t in 0..steps {
+                let offset = t * classes;
+                let mut best = 0usize;
+                let mut best_score = output[offset];
+                for c in 1..classes {
+                    let v = output[offset + c];
+                    if v > best_score {
+                        best_score = v;
+                        best = c;
+                    }
                 }
-            }
-            // 丢弃 blank(0) 与连续重复类；注意 previous 仍要更新。
-            if best == 0 || best as i32 == previous {
+                // 丢弃 blank(0) 与连续重复类；注意 previous 仍要更新。
+                if best == 0 || best as i32 == previous {
+                    previous = best as i32;
+                    continue;
+                }
                 previous = best as i32;
-                continue;
-            }
-            previous = best as i32;
 
-            let natural_x = job.from as f64 + (t as f64 + 0.5) * step_width;
-            // 丢掉 core 边缘的 sliver（相邻段可能重复解码同一字形）
-            if natural_x < (job.core0 + 2) as f64 || natural_x >= job.core1 as f64 {
-                continue;
+                let natural_x = job.from as f64 + (t as f64 + 0.5) * step_width;
+                // 丢掉 core 边缘的 sliver（相邻段可能重复解码同一字形）
+                if natural_x < (job.core0 + 2) as f64 || natural_x >= job.core1 as f64 {
+                    continue;
+                }
+                if best == space_class {
+                    pending_space = true;
+                    continue;
+                }
+                let glyph: &[u16] = if best < self.dict.len() {
+                    &self.dict[best]
+                } else {
+                    &[]
+                };
+                if glyph.is_empty() {
+                    continue;
+                }
+                chars.push(RecognisedChar {
+                    value: glyph[0], // C# item.Value = glyph[0]（取第一个 UTF-16 code unit）
+                    w: step_width * job.scale,
+                    x: job.rect.x as f64 + natural_x * job.scale,
+                    space: pending_space,
+                });
+                pending_space = false;
             }
-            if best == space_class {
-                pending_space = true;
-                continue;
-            }
-            let glyph: &[u16] = if best < self.dict.len() {
-                &self.dict[best]
-            } else {
-                &[]
-            };
-            if glyph.is_empty() {
-                continue;
-            }
-            chars.push(RecognisedChar {
-                value: glyph[0], // C# item.Value = glyph[0]（取第一个 UTF-16 code unit）
-                w: step_width * job.scale,
-                x: job.rect.x as f64 + natural_x * job.scale,
-                space: pending_space,
-            });
-            pending_space = false;
-        }
-        chars
+            chars
+        }).unwrap_or_default()
     }
 }
 
