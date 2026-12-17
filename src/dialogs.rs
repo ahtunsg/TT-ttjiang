@@ -305,7 +305,7 @@ pub(crate) fn build_card(kind: DialogKind, service_text: &str) -> Card {
 impl Dialog {
     pub fn create(parent: win::HWND, kind: DialogKind, class: &[u16],
                   initial: Option<&profile::Shortcut>, service_text: &str) -> Result<Dialog, String> {
-        let font = win::make_font(14, false);
+        let font = win::font(14, false);
         // Editing keeps the tile's slot; without this, saving an edited
         // shortcut sends it to the first free cell and it jumps.
         let pos = initial.map(|s| s.pos).unwrap_or(-1);
@@ -406,7 +406,7 @@ impl Dialog {
     pub fn close(&mut self) {
         unsafe {
             if !self.hwnd.is_null() { win::DestroyWindow(self.hwnd); self.hwnd = std::ptr::null_mut(); }
-            if !self.font.is_null() { win::DeleteObject(self.font); self.font = std::ptr::null_mut(); }
+            self.font = std::ptr::null_mut();
         }
     }
 }
