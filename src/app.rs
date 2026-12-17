@@ -3,12 +3,13 @@
 // dispatched by HWND; there is no WPF dispatcher or mixed-rendering pump.
 
 use std::cell::Cell;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering};
 
 use crate::capture;
 use crate::config::Config;
 use crate::dialogs::{self, Dialog};
-use crate::everything;
+use crate::everything::{self, FileHit};
 use crate::image::{self, Image};
 use crate::overlay::{self, ActionBar, Overlay, Toast};
 use crate::paddle::{self, PaddleOcr};
@@ -23,9 +24,15 @@ const TIMER_HOTKEY_RETRY: usize = 2;
 const TIMER_TRAY_RETRY: usize = 3;
 const TIMER_CAPTURE_DELAY: usize = 4;
 const TIMER_SEARCH_DEBOUNCE: usize = 5;
+/// Delayed check after the panel loses activation. The delay matters: Windows
+/// sends WM_ACTIVATE before the next window has finished coming forward, so
+/// asking "who is in front now" in the handler itself would answer with the
+/// panel or with a window that is about to be replaced.
+const TIMER_AUTO_HIDE: usize = 6;
 const WM_APP_ACTIVATE: u32 = win::WM_APP + 3;
 const WM_APP_SEARCH_DONE: u32 = win::WM_APP + 4;
 const WM_APP_CANCEL_CAPTURE: u32 = win::WM_APP + 6;
+const WM_APP_OCR_READY: u32 = win::WM_APP + 7;
 // Upper bound for the search box. The field shows roughly 30 characters, so a
 // paste longer than this is a mis-aimed Ctrl+V rather than a query worth
 // running against the index.
@@ -53,7 +60,7 @@ pub(crate) fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 pub struct SearchDone {
     pub seq: u64,
-    pub paths: Vec<String>,
+    pub hits: Vec<FileHit>,
     pub error: Option<String>,
 }
 
@@ -78,7 +85,7 @@ pub struct App {
     pub hotkey_ok: bool,
     pub hook: win::HANDLE,
     pub config: Config,
-    pub screen: Option<Image>,
+    pub screen: Option<Arc<Image>>,
     pub selection: Rect,
     pub vs: Rect,
     pub ocr: *mut PaddleOcr,
@@ -90,7 +97,7 @@ pub struct App {
     /// Set while the field text is being rewritten from `EN_CHANGE`, so the
     /// truncating `SetWindowText` does not re-enter the handler.
     pub syncing_query: bool,
-    pub search_hits: Vec<String>,
+    pub search_hits: Vec<FileHit>,
     pub search_error: Option<String>,
     pub search_busy: bool,
     pub search_seq: u64,
@@ -101,6 +108,8 @@ pub struct App {
     pub logo: Option<Image>,
     pub hover_tile: i32,
     pub hover_row: i32,
+    /// Index into SORT_LABELS, or -1; only meaningful in Rows mode.
+    pub hover_sort: i32,
     /// The "+ 添加" cell is not a shortcut, so it needs its own hover flag.
     pub hover_add: bool,
     /// First visible result row; keeps long Everything lists reachable.
@@ -125,6 +134,11 @@ pub struct OcrDone {
     pub language: String,
     pub engine: String,
     pub error: Option<String>,
+}
+
+pub struct OcrLoad {
+    pub dir: Result<String, String>,
+    pub engine: Result<PaddleOcr, String>,
 }
 
 /// A panic used to end the process with nothing on screen: windows_subsystem
@@ -200,7 +214,7 @@ pub fn run() {
         let headless = args.first()
             .map(|a| a == "--ui-smoke" || a == "--overlay-shot" || a == "--about-shot"
                 || a == "--dialog-shot" || a == "--tray-anchor" || a == "--show-test"
-                || a == "--restore-test"
+                || a == "--restore-test" || a == "--blur-test" || a == "--sort-test"
                 || a == "--click-test" || a == "--dialog-screen" || a == "--panel-screen"
                 || a == "--add-click-test" || a == "--icon-dump" || a == "--paste-test"
                 || a == "--esc-test" || a == "--key-test" || a == "--field-shot")
@@ -325,14 +339,14 @@ pub fn run() {
             search_busy: false, search_seq: 0, dx_result: String::new(),
             dialog: None,
             logo,
-            hover_tile: -1, hover_row: -1, hover_add: false, scroll_rows: 0,
+            hover_tile: -1, hover_row: -1, hover_sort: -1, hover_add: false, scroll_rows: 0,
             drag_from: -1, drag_active: false, drag_cur: (0, 0), drag_offset: (0, 0),
             tracking_leave: false,
             balloon_shown: false, quit: false,
         };
 
         APP_PTR.with(|p| p.set(&mut app as *mut App));
-        win::log("TT酱 4.4 (Rust) 启动");
+        win::log("TT酱 4.6 (Rust) 启动");
         win::log(&format!("内置文件搜索组件: {}", if everything::components_present() {
             "齐备".to_string()
         } else {
@@ -352,10 +366,12 @@ pub fn run() {
                     app.query = "报告".into();
                     app.search_hits = (0..n)
                         .map(|i| {
-                            format!(
+                            let h = FileHit::new(format!(
                                 "C://Users//Ryan//Documents//2026//季度经营报告_{:02}.docx",
                                 i + 1
-                            )
+                            ));
+                            h.set_meta("DOCX".into(), format!("2026-11-{:02} 15:30", 20 + i % 9));
+                            h
                         })
                         .collect();
                     if let Some(v) = args.get(3) {
@@ -522,6 +538,127 @@ pub fn run() {
                 "{{\n  \"minimisedFirst\": {},\n  \"stillIconicAfterWake\": {},\n  \
                  \"visibleAfterWake\": {},\n  \"ok\": {}\n}}\n",
                 was_iconic, iconic, visible, ok));
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+
+        if !args.is_empty() && args[0] == "--blur-test" {
+            // Guards the 4.5 tray toggle end to end: a real WM_ACTIVATE on the
+            // panel must schedule the deferred check, which hides the panel
+            // only while hide_on_blur is on. Own dialogs and captures have
+            // their own guards, so they are not exercised here.
+            let out = args.get(1).cloned().unwrap_or_else(|| "blur.json".into());
+            let mut m: win::MSG = Default::default();
+            let pump = |ms: u64, m: &mut win::MSG| {
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < std::time::Duration::from_millis(ms) {
+                    while win::PeekMessageW(m, std::ptr::null_mut(), 0, 0, 1) > 0 {
+                        win::TranslateMessage(m);
+                        win::DispatchMessageW(m);
+                    }
+                    win::Sleep(8);
+                }
+            };
+            let cls = register("TTJiang_BlurProbe", Some(blur_probe_proc));
+            let title = win::wide("TT酱失焦探针");
+            let probe = win::CreateWindowExW(0, cls.as_ptr(), title.as_ptr(),
+                win::WS_POPUP | win::WS_CAPTION | win::WS_SYSMENU | win::WS_VISIBLE,
+                0, 0, 200, 120, std::ptr::null_mut(), std::ptr::null_mut(),
+                win::GetModuleHandleW(std::ptr::null()), std::ptr::null_mut());
+
+            app.config.hide_on_blur = true;
+            app.show_main();
+            pump(180, &mut m);
+            let visible_first = win::IsWindowVisible(app.main) != 0;
+            // Post the activation message so the test is deterministic even
+            // when Windows refuses a foreground switch from a background
+            // process; the deferred check still reads the real foreground.
+            win::PostMessageW(app.main, win::WM_ACTIVATE,
+                win::WA_INACTIVE as win::WPARAM, probe as win::LPARAM);
+            pump(420, &mut m);
+            let hidden_on_blur = win::IsWindowVisible(app.main) == 0;
+
+            app.config.hide_on_blur = false;
+            app.show_main();
+            pump(180, &mut m);
+            win::PostMessageW(app.main, win::WM_ACTIVATE,
+                win::WA_INACTIVE as win::WPARAM, probe as win::LPARAM);
+            pump(420, &mut m);
+            let stays_when_off = win::IsWindowVisible(app.main) != 0;
+            let ok = visible_first && hidden_on_blur && stays_when_off;
+            let _ = std::fs::write(&out, format!(
+                "{{\n  \"visibleBefore\": {},\n  \"hiddenWhenOn\": {},\n  \
+                 \"staysVisibleWhenOff\": {},\n  \"ok\": {}\n}}\n",
+                visible_first, hidden_on_blur, stays_when_off, ok));
+            if !probe.is_null() { win::DestroyWindow(probe); }
+            std::process::exit(if ok { 0 } else { 1 });
+        }
+
+        if !args.is_empty() && args[0] == "--sort-test" {
+            // End to end: the decorated query must really be ordered by
+            // modified time, and a real click on the strip must change the
+            // persisted sort key and flip the direction on a second click.
+            let out = args.get(1).cloned().unwrap_or_else(|| "sort.json".into());
+            let cfg = format!("{}\\shortcuts.json", win::exe_dir());
+            let saved = std::fs::read(&cfg).ok();
+
+            let opts = everything::SearchOptions {
+                sort_key: 2, ascending: false, match_full_path: false,
+            };
+            let direct = everything::query("ttjiang", opts);
+            let times: Vec<String> = direct.hits.iter().take(3)
+                .map(|h| h.modified().to_string()).collect();
+            let kinds: Vec<String> = direct.hits.iter().take(3)
+                .map(|h| h.kind().to_string()).collect();
+            let decorated = direct.hits.iter().any(|h| !h.kind().is_empty())
+                && direct.hits.iter().any(|h| !h.modified().is_empty());
+            let descending = times.windows(2).all(|w| w[0] >= w[1]);
+
+            app.show_main();
+            app.query = "ttjiang".into();
+            app.start_search();
+            let mut m: win::MSG = Default::default();
+            let pump = |ms: u64, m: &mut win::MSG| {
+                let t0 = std::time::Instant::now();
+                while t0.elapsed() < std::time::Duration::from_millis(ms) {
+                    while win::PeekMessageW(m, std::ptr::null_mut(), 0, 0, 1) > 0 {
+                        win::TranslateMessage(m);
+                        win::DispatchMessageW(m);
+                    }
+                    win::Sleep(8);
+                }
+            };
+            pump(300, &mut m);
+            let mut rc: win::RECT = Default::default();
+            win::GetClientRect(app.main, &mut rc);
+            let item = sort_item_rects(&rc)[2]; // 修改时间
+            let cy = ((item.1 + item.3) / 2) as isize;
+            let cx = ((item.0 + item.2) / 2) as isize;
+            let pt = (cy << 16) | (cx & 0xFFFF);
+            win::PostMessageW(app.main, win::WM_LBUTTONDOWN, 1, pt);
+            pump(300, &mut m);
+            let key_after = app.settings.search_sort_key;
+            let asc_first = app.settings.search_sort_ascending;
+            win::PostMessageW(app.main, win::WM_LBUTTONDOWN, 1, pt);
+            pump(300, &mut m);
+            let asc_second = app.settings.search_sort_ascending;
+            let persisted = std::fs::read(&cfg)
+                .map(|b| String::from_utf8_lossy(&b).contains("\"searchSortKey\": 2"))
+                .unwrap_or(false);
+            if let Some(b) = saved { let _ = std::fs::write(&cfg, b); }
+
+            let ok = direct.hits.len() >= 2 && decorated && descending
+                && key_after == 2 && asc_first != asc_second && persisted;
+            let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+            let arr = |v: &[String]| {
+                v.iter().map(|s| format!("\"{}\"", esc(s))).collect::<Vec<_>>().join(", ")
+            };
+            let _ = std::fs::write(&out, format!(
+                "{{\n  \"directCount\": {},\n  \"kinds\": [{}],\n  \"times\": [{}],\n  \
+                 \"decorated\": {},\n  \"timesDescending\": {},\n  \
+                 \"keyAfterClick\": {},\n  \"ascFirst\": {},\n  \"ascSecond\": {},\n  \
+                 \"persisted\": {},\n  \"ok\": {}\n}}\n",
+                direct.hits.len(), arr(&kinds), arr(&times), decorated, descending,
+                key_after, asc_first, asc_second, persisted, ok));
             std::process::exit(if ok { 0 } else { 1 });
         }
 
@@ -985,47 +1122,25 @@ pub fn run() {
         // high and silently disable double-Ctrl for the rest of the session.
         CTRL_TICK.store(0, Ordering::SeqCst);
 
-        // Load the v6 tiny engine once, on this thread. Same files as 3.3.
-        match paddle::find_runtime_dir() {
-            Ok(dir) => match PaddleOcr::new(&dir) {
-                Ok(engine) => {
-                    let boxed = Box::new(engine);
-                    app.ocr = Box::into_raw(boxed);
-                    let eng = &*app.ocr;
-                    eng.warmup();
-                    win::log(&format!("PP-OCRv6 tiny 就绪: {}", dir));
-                }
-                Err(e) => {
-                    win::log(&format!("本地 OCR 加载失败: {}", e));
-                    // Silent failure is the worst outcome: the tray appears,
-                    // shortcuts open the UI, and only OCR quietly does nothing
-                    // until the user gives up. Say it once, up front, and name
-                    // the missing piece instead of a stack trace.
-                    win::message_box(
-                        &format!(
-                            "OCR 组件加载失败，截图识别功能将不可用。\n\n目录：{}\n原因：{}\n\n请确认 ocr 子目录里同时存在 det.onnx、rec.onnx、keys.txt、\nonnxruntime.dll 与 VC 运行库（vcruntime140.dll 等）。\n重新解压完整压缩包可修复。\n\n详细日志：{}\nttjiang.log",
-                            dir,
-                            e,
-                            win::exe_dir()
-                        ),
-                        "TT酱 - OCR 不可用",
-                        0x30,
-                    );
-                }
-            },
-            Err(e) => {
-                win::log(&format!("ocr 目录不可用: {}", e));
-                win::message_box(
-                    &format!(
-                        "找不到 OCR 运行库目录，截图识别功能将不可用。\n\n原因：{}\n\nocr 文件夹需要与 TT酱.exe 放在同一目录下，\n重新解压完整压缩包可修复。\n\n详细日志：{}\nttjiang.log",
-                        e,
-                        win::exe_dir()
-                    ),
-                    "TT酱 - OCR 不可用",
-                    0x30,
-                );
+        // Load the OCR engine off the UI thread: tray, hotkey and the panel
+        // must be usable before the two ONNX sessions finish loading/warming.
+        // The result comes back through WM_APP_OCR_READY.
+        let host_id = host as usize;
+        std::thread::spawn(move || {
+            let dir = paddle::find_runtime_dir();
+            let engine = match &dir {
+                Ok(d) => match PaddleOcr::new(d) {
+                    Ok(e) => { e.warmup(); Ok(e) }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e.clone()),
+            };
+            let done = Box::new(OcrLoad { dir, engine });
+            unsafe {
+                win::PostMessageW(host_id as win::HWND, WM_APP_OCR_READY, 0,
+                    Box::into_raw(done) as win::LPARAM);
             }
-        }
+        });
 
         loop {
             let mut msg: win::MSG = Default::default();
@@ -1043,6 +1158,37 @@ pub fn run() {
 }
 
 impl App {
+    fn on_ocr_ready(&mut self, done: OcrLoad) {
+        match done.dir {
+            Ok(dir) => match done.engine {
+                Ok(engine) => {
+                    self.ocr = Box::into_raw(Box::new(engine));
+                    win::log(&format!("PP-OCRv6 small det + tiny rec 就绪: {}", dir));
+                }
+                Err(e) => {
+                    win::log(&format!("本地 OCR 加载失败: {}", e));
+                    win::message_box(
+                        &format!(
+                            "OCR 组件加载失败，截图识别功能将不可用。\n\n目录：{}\n原因：{}\n\n请确认 ocr 子目录里同时存在 det.onnx、rec.onnx、keys.txt、\nonnxruntime.dll 与 VC 运行库（vcruntime140.dll 等）。\n重新解压完整压缩包可修复。\n\n详细日志：{}\nttjiang.log",
+                            dir, e, win::exe_dir()
+                        ),
+                        "TT酱 - OCR 不可用", 0x30,
+                    );
+                }
+            },
+            Err(e) => {
+                win::log(&format!("ocr 目录不可用: {}", e));
+                win::message_box(
+                    &format!(
+                        "找不到 OCR 运行库目录，截图识别功能将不可用。\n\n原因：{}\n\nocr 文件夹需要与 TT酱.exe 放在同一目录下，\n重新解压完整压缩包可修复。\n\n详细日志：{}\nttjiang.log",
+                        e, win::exe_dir()
+                    ),
+                    "TT酱 - OCR 不可用", 0x30,
+                );
+            }
+        }
+    }
+
     fn cleanup(&mut self) {
         unsafe {
             if let Some(mut o) = self.overlay.take() { o.close(); }
@@ -1082,6 +1228,9 @@ impl App {
             self.hover_row = -1;
             self.hover_add = false;
             win::KillTimer(self.host, TIMER_SEARCH_DEBOUNCE);
+            // A pending auto-hide from the last time the panel was shown must
+            // not fire against the window that is being re-opened.
+            win::KillTimer(self.host, TIMER_AUTO_HIDE);
             // Always SW_RESTORE, never SW_SHOW. SW_SHOW displays a window at
             // its *current* size and position, which leaves a minimised window
             // as an icon. The old IsIconic/IsZoomed guard could miss a window
@@ -1103,7 +1252,39 @@ impl App {
     }
 
     fn hide_main(&mut self) {
+        self.hover_sort = -1;
         unsafe { if !self.main.is_null() { win::ShowWindow(self.main, win::SW_HIDE); } }
+    }
+
+    /// Arm the delayed "did the panel really lose the user" check.
+    fn schedule_auto_hide(&mut self) {
+        if !self.config.hide_on_blur { return; }
+        unsafe { win::SetTimer(self.host, TIMER_AUTO_HIDE, 160, std::ptr::null_mut()); }
+    }
+
+    /// Close the panel once another window is genuinely in front.
+    ///
+    /// The activation event alone is not enough: opening the shortcut editor,
+    /// the settings card, About, or a file picker also deactivates the panel,
+    /// and hiding it there would yank the panel out from under its own dialog.
+    /// So the decision is made from the foreground window, and anything the
+    /// launcher owns counts as still being inside the launcher.
+    fn hide_if_inactive(&mut self) {
+        unsafe {
+            win::KillTimer(self.host, TIMER_AUTO_HIDE);
+            if !self.config.hide_on_blur { return; }
+            if self.main.is_null() || win::IsWindowVisible(self.main) == 0 { return; }
+            // A capture owns the screen from the moment Ctrl+1 is pressed.
+            if self.overlay.is_some() || self.bar.is_some() || self.screen.is_some() { return; }
+            // Our own dialogs are separate top-level windows.
+            if self.dialog.is_some() { return; }
+            if self.drag_from >= 0 || self.drag_active { return; }
+            let fg = win::GetForegroundWindow();
+            if fg.is_null() { return; }
+            if fg == self.main || win::IsChild(self.main, fg) != 0 { return; }
+            win::log("面板失焦，自动收起");
+            self.hide_main();
+        }
     }
 
     /// Drop a shortcut on a grid slot and persist it at once. A position that
@@ -1152,9 +1333,10 @@ impl App {
             Err(e) => { self.toast(&format!("截图失败：{}", e), false, 3600); return; }
         };
         self.vs = win::virtual_screen();
-        match Overlay::new(img.clone(), self.vs, &self.cls_overlay) {
+        let screen = Arc::new(img);
+        match Overlay::new(screen.clone(), self.vs, &self.cls_overlay) {
             Ok(ov) => {
-                self.screen = Some(img);
+                self.screen = Some(screen);
                 self.overlay = Some(ov);
                 self.overlay.as_ref().unwrap().show();
             }
@@ -1190,11 +1372,10 @@ impl App {
             if let Some(t) = self.toast.as_mut() { t.hide(); }
             return;
         }
-        let screen = match self.screen.as_ref() {
-            Some(s) => s.clone(),
+        let img = match self.screen.as_ref() {
+            Some(s) => capture::crop(s, self.selection, self.vs),
             None => { self.cancel_capture(); return; }
         };
-        let img = capture::crop(&screen, self.selection, self.vs);
         let mut done = false;
         match action {
             overlay::ACTION_IMAGE => {
@@ -1344,6 +1525,12 @@ impl App {
                 self.toast(if on { "已开启开机自动启动" } else { "已关闭开机自动启动" }, true, 2200);
             }
             11 => self.open_about_dialog(),
+            12 => {
+                self.config.hide_on_blur = !self.config.hide_on_blur;
+                self.config.save();
+                let on = self.config.hide_on_blur;
+                self.toast(if on { "已开启：失去焦点时收起面板" } else { "已关闭：面板常驻" }, true, 2200);
+            }
             9 => { self.quit = true; unsafe { win::PostQuitMessage(0); } }
             _ => {}
         }
@@ -1549,8 +1736,8 @@ impl App {
                     let _ = capture::copy_text(&self.dx_result);
                     self.toast("已复制大写金额", true, 1800);
                 } else {
-                    let rows = main_rows(self);
-                    open_row(self, rows.first().map(|r| &r.0));
+                    let kind = row_kind_at(self, 0);
+                    open_row(self, kind.as_ref());
                 }
                 true
             }
@@ -1622,7 +1809,7 @@ impl App {
         let opts = self.settings.options();
         std::thread::spawn(move || {
             let out = everything::query(&q, opts);
-            let done = Box::new(SearchDone { seq, paths: out.paths, error: out.error });
+            let done = Box::new(SearchDone { seq, hits: out.hits, error: out.error });
             unsafe {
                 win::PostMessageW(host as win::HWND, WM_APP_SEARCH_DONE, seq as usize,
                     Box::into_raw(done) as win::LPARAM);
@@ -1635,7 +1822,7 @@ impl App {
         if raw.is_null() { return; }
         let done = unsafe { *Box::from_raw(raw) };
         if done.seq != self.search_seq { return; } // stale query, ignore
-        self.search_hits = done.paths;
+        self.search_hits = done.hits;
         self.scroll_rows = 0;
         self.search_error = done.error;
         self.search_busy = false;
@@ -1798,6 +1985,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: win::WPARAM, l: win::LPARA
     win::CallNextHookEx(std::ptr::null_mut(), code, w, l)
 }
 
+/// Deliberately inert window used by `--blur-test` as a different foreground
+/// window. It must not share the launcher's wnd_proc, or the probe itself
+/// would be treated as the panel.
+unsafe extern "system" fn blur_probe_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l: win::LPARAM) -> win::LRESULT {
+    win::DefWindowProcW(hwnd, msg, w, l)
+}
+
 unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l: win::LPARAM) -> win::LRESULT {
     let ptr = APP_PTR.with(|c| c.get());
     if ptr.is_null() {
@@ -1815,6 +2009,7 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
             win::WM_HOTKEY if w == 1 => app.begin_capture(),
             win::WM_TIMER if w == TIMER_CAPTURE_DELAY => app.grab_and_show(),
             win::WM_TIMER if w == TIMER_SEARCH_DEBOUNCE => app.start_search(),
+            win::WM_TIMER if w == TIMER_AUTO_HIDE => app.hide_if_inactive(),
             win::WM_TIMER if w == TIMER_HOTKEY_RETRY => {
                 let (mods, vk) = app.config.parse_hotkey();
                 if win::RegisterHotKey(app.host, 1, mods, vk) != 0 {
@@ -1835,7 +2030,7 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
                 if ev == win::WM_LBUTTONDBLCLK {
                     app.show_main();
                 } else if ev == win::WM_RBUTTONUP || ev == win::WM_CONTEXTMENU {
-                    let cmd = tray::show_menu(app.host, &app.config.hotkey_text(), tray::autostart_enabled());
+                    let cmd = tray::show_menu(app.host, &app.config.hotkey_text(), tray::autostart_enabled(), app.config.hide_on_blur);
                     if cmd != 0 { app.menu_command(cmd); }
                 }
             }
@@ -1843,6 +2038,9 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
             WM_APP_CANCEL_CAPTURE => app.cancel_capture(),
             dialogs::WM_APP_DIALOG_CMD => app.on_dialog_command(w as i32),
             WM_APP_SEARCH_DONE => app.on_search_done(l as *mut SearchDone),
+            WM_APP_OCR_READY => {
+                if l != 0 { app.on_ocr_ready(*Box::from_raw(l as *mut OcrLoad)); }
+            }
             win::WM_APP_OCR_DONE => {
                 let raw = l as *mut OcrDone;
                 if !raw.is_null() {
@@ -2055,6 +2253,10 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
                 }
             }
             win::WM_CLOSE => { app.hide_main(); return 0; }
+            win::WM_ACTIVATE if (w & 0xFFFF) as u32 == win::WA_INACTIVE => {
+                app.schedule_auto_hide();
+                return 0;
+            }
             win::WM_GETMINMAXINFO => {
                 // One size only. Aero Snap (Win+Left, dragging the caption to a
                 // screen edge) resizes even a caption-only window, so the limit
@@ -2113,6 +2315,20 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
                     app.open_settings_dialog();
                     return 0;
                 }
+                if main_mode(app) == MainMode::Rows {
+                    if let Some(k) = sort_hit(&rc, x, y) {
+                        if app.settings.search_sort_key == k as i32 {
+                            app.settings.search_sort_ascending =
+                                if app.settings.search_sort_ascending != 0 { 0 } else { 1 };
+                        } else {
+                            app.settings.search_sort_key = k as i32;
+                        }
+                        // Persist first: a restart must keep the chosen order.
+                        let _ = profile::save_all(&app.shortcuts, &app.settings);
+                        app.start_search();
+                        return 0;
+                    }
+                }
                 // The + tile sits in a grid cell, so it has to be tested before
                 // the tile hit test: it is drawn inside the board, not above it.
                 if add_tile_rect(app, &rc).map_or(false, |r| inside(r, x, y)) {
@@ -2132,8 +2348,8 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
                     return 0;
                 }
                 if let Some(i) = row_hit(app, &rc, x, y) {
-                    let kind = main_rows(app)[i].0.clone();
-                    open_row(app, Some(&kind));
+                    let kind = row_kind_at(app, i);
+                    open_row(app, kind.as_ref());
                 }
                 return 0;
             }
@@ -2180,8 +2396,9 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
                     return 0;
                 }
                 if let Some(i) = row_hit(app, &rc, x, y) {
-                    let kind = main_rows(app)[i].0.clone();
-                    show_row_menu(app, hwnd, &kind);
+                    if let Some(kind) = row_kind_at(app, i) {
+                        show_row_menu(app, hwnd, &kind);
+                    }
                 }
                 return 0;
             }
@@ -2192,7 +2409,7 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
                     let delta = ((w >> 16) & 0xFFFF) as i16 as i32;
                     let step = if delta > 0 { -3 } else { 3 };
                     let before = clamped_scroll(app, &rc);
-                    let max = (main_rows(app).len() as i32 - visible_rows(&rc)).max(0);
+                    let max = (row_count(app) as i32 - visible_rows(&rc)).max(0);
                     let after = (before + step).clamp(0, max);
                     if after != before {
                         app.scroll_rows = after;
@@ -2234,6 +2451,13 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
                         return 0;
                     }
                 }
+                let sh = if main_mode(app) == MainMode::Rows {
+                    sort_hit(&rc, x, y).map(|v| v as i32).unwrap_or(-1)
+                } else { -1 };
+                if sh != app.hover_sort {
+                    app.hover_sort = sh;
+                    win::InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 let t = tile_hit(app, &rc, x, y).map(|v| v as i32).unwrap_or(-1);
                 let r = row_hit(app, &rc, x, y).map(|v| v as i32).unwrap_or(-1);
                 let a = add_tile_rect(app, &rc).map_or(false, |b| inside(b, x, y));
@@ -2252,6 +2476,10 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
             }
             win::WM_MOUSELEAVE => {
                 app.tracking_leave = false;
+                if app.hover_sort >= 0 {
+                    app.hover_sort = -1;
+                    win::InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
                 if app.hover_tile >= 0 || app.hover_row >= 0 || app.hover_add {
                     let mut rc: win::RECT = Default::default();
                     win::GetClientRect(hwnd, &mut rc);
@@ -2272,20 +2500,51 @@ unsafe extern "system" fn wnd_proc(hwnd: win::HWND, msg: u32, w: win::WPARAM, l:
 }
 
 #[derive(Clone)]
-enum RowKind { Shortcut(usize), File(String) }
+enum RowKind { Shortcut(usize), File(usize) }
 
-/// One list of rows for both drawing and hit-testing, so a click can never
-/// open a different item than the one under the cursor.
-fn main_rows(app: &App) -> Vec<(RowKind, String, String)> {
+/// Row count without building the display strings: hit-testing and scroll
+/// clamping run on every mouse move and must not allocate a full row list.
+fn row_count(app: &App) -> usize {
+    if !app.dx_result.is_empty() { return 0; }
+    if !app.search_hits.is_empty() { return app.search_hits.len(); }
+    let q = app.query.trim().to_lowercase();
+    if !q.is_empty() && (app.search_busy || app.search_error.is_some()) { return 0; }
+    if q.is_empty() { return app.shortcuts.len(); }
+    app.shortcuts.iter().filter(|s| {
+        s.name.to_lowercase().contains(&q) || s.path.to_lowercase().contains(&q)
+    }).count()
+}
+
+/// Kind of row `idx`, without building any row strings. `None` when the row
+/// index is out of range for the current result set.
+fn row_kind_at(app: &App, idx: usize) -> Option<RowKind> {
+    if !app.dx_result.is_empty() { return None; }
+    if !app.search_hits.is_empty() {
+        return (idx < app.search_hits.len()).then_some(RowKind::File(idx));
+    }
+    let q = app.query.trim().to_lowercase();
+    if !q.is_empty() && (app.search_busy || app.search_error.is_some()) { return None; }
+    if q.is_empty() {
+        return (idx < app.shortcuts.len()).then_some(RowKind::Shortcut(idx));
+    }
+    app.shortcuts.iter().enumerate()
+        .filter(|(_, s)| s.name.to_lowercase().contains(&q) || s.path.to_lowercase().contains(&q))
+        .nth(idx).map(|(i, _)| RowKind::Shortcut(i))
+}
+
+/// One list of rows for drawing. File type / modified time are fetched from
+/// `search_hits` only for the rows actually painted.
+fn main_rows(app: &App) -> Vec<(RowKind, String, String, String, String)> {
     let q = app.query.trim().to_lowercase();
     let mut out = Vec::new();
     if !app.dx_result.is_empty() { return out; }
     if !app.search_hits.is_empty() {
-        for p in &app.search_hits {
-            let name = p.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(p).to_string();
-            let dir = p.rsplit_once(|c| c == '\\' || c == '/')
+        for (i, hit) in app.search_hits.iter().enumerate() {
+            let name = hit.path.rsplit(|c| c == '\\' || c == '/')
+                .next().unwrap_or(&hit.path).to_string();
+            let dir = hit.path.rsplit_once(|c| c == '\\' || c == '/')
                 .map(|x| x.0.to_string()).unwrap_or_default();
-            out.push((RowKind::File(p.clone()), name, dir));
+            out.push((RowKind::File(i), name, dir, String::new(), String::new()));
         }
         return out;
     }
@@ -2295,7 +2554,8 @@ fn main_rows(app: &App) -> Vec<(RowKind, String, String)> {
             || s.name.to_lowercase().contains(&q)
             || s.path.to_lowercase().contains(&q)
         {
-            out.push((RowKind::Shortcut(i), s.display_name(), s.path.clone()));
+            out.push((RowKind::Shortcut(i), s.display_name(), s.path.clone(),
+                String::new(), String::new()));
         }
     }
     out
@@ -2465,7 +2725,9 @@ fn open_row(app: &mut App, kind: Option<&RowKind>) {
             let s = app.shortcuts.get(*i).cloned();
             if let Some(s) = s { launch_shortcut(&s); app.hide_main(); }
         }
-        Some(RowKind::File(p)) => { open_with_shell(p); app.hide_main(); }
+        Some(RowKind::File(i)) => {
+            if let Some(h) = app.search_hits.get(*i) { open_with_shell(&h.path); app.hide_main(); }
+        }
         None => {}
     }
 }
@@ -2502,7 +2764,7 @@ fn show_row_menu(app: &mut App, hwnd: win::HWND, kind: &RowKind) {
 
         let path = match kind {
             RowKind::Shortcut(i) => app.shortcuts.get(*i).map(|s| s.path.clone()).unwrap_or_default(),
-            RowKind::File(p) => p.clone(),
+            RowKind::File(i) => app.search_hits.get(*i).map(|h| h.path.clone()).unwrap_or_default(),
         };
         match cmd {
             ROW_OPEN => open_row(app, Some(kind)),
@@ -2534,6 +2796,9 @@ const INNER_PAD_X: i32 = 22;
 const INNER_PAD_TOP: i32 = 18;
 const INNER_PAD_BOTTOM: i32 = 16;
 const SEARCH_H: i32 = 46;
+/// Clickable "名称 / 类型 / 修改时间" strip between the field and the rows.
+const SORT_BAR_H: i32 = 20;
+const SORT_LABELS: [&str; 3] = ["名称", "类型", "修改时间"];
 const TILE_GAP: i32 = 2;
 const ROW_H: i32 = 46;
 
@@ -2588,7 +2853,45 @@ fn main_mode(app: &App) -> MainMode {
 
 fn inner_left() -> i32 { MAIN_MARGIN + INNER_PAD_X }
 fn inner_right(rc: &win::RECT) -> i32 { rc.right - MAIN_MARGIN - INNER_PAD_X }
-fn content_top() -> i32 { MAIN_MARGIN + INNER_PAD_TOP + SEARCH_H + 18 }
+fn content_top() -> i32 { MAIN_MARGIN + INNER_PAD_TOP + SEARCH_H + SORT_BAR_H + 6 }
+
+fn sort_bar_rect(rc: &win::RECT) -> (i32, i32, i32, i32) {
+    let t = MAIN_MARGIN + INNER_PAD_TOP + SEARCH_H + 2;
+    (inner_left() + 2, t, inner_right(rc) - 2, t + SORT_BAR_H)
+}
+
+/// Horizontal bounds of the three result columns, shared by the sort strip
+/// and the row painter. The type/modified columns are anchored to the right
+/// edge (as they have always been in the rows); the name column owns the
+/// remaining space. Deriving both from here is what keeps a header directly
+/// above the values it sorts, at any panel width.
+fn row_columns(rc: &win::RECT) -> [(i32, i32); 3] {
+    let left = inner_left();
+    let right = inner_right(rc);
+    [
+        (left + 10, right - 196),   // name / folder
+        (right - 190, right - 120), // type (centred)
+        (right - 116, right - 10),  // modified
+    ]
+}
+
+/// Shared by the painter and the mouse handler: a click can never select a
+/// different sort key than the label under the pointer.
+fn sort_item_rects(rc: &win::RECT) -> [(i32, i32, i32, i32); 3] {
+    let (_, t, _, b) = sort_bar_rect(rc);
+    let cols = row_columns(rc);
+    [
+        (cols[0].0, t, cols[0].1, b),
+        (cols[1].0, t, cols[1].1, b),
+        (cols[2].0, t, cols[2].1, b),
+    ]
+}
+
+fn sort_hit(rc: &win::RECT, x: i32, y: i32) -> Option<usize> {
+    let (_, t, _, b) = sort_bar_rect(rc);
+    if y < t || y >= b { return None; }
+    sort_item_rects(rc).iter().position(|r| x >= r.0 && x < r.2)
+}
 
 /// One cell: whatever is left between the search box and the footer, split
 /// 8x4. Deriving the size instead of hard-coding 110x108 is what lets the
@@ -2644,12 +2947,16 @@ fn slot_map_of(shortcuts: &[profile::Shortcut]) -> Vec<Option<usize>> {
         let p = s.pos as usize;
         if p < len && map[p].is_none() { map[p] = Some(i); }
     }
+    // Mark placed shortcuts once, then fill the lowest free slot with a
+    // monotonically advancing cursor: the old any()/position() pair scanned
+    // the whole map for every auto-placed item (quadratic on a full board).
+    let mut used = vec![false; n];
+    for v in map.iter().flatten() { used[*v] = true; }
+    let mut free = 0usize;
     for i in 0..n {
-        if map.iter().any(|v| *v == Some(i)) { continue; }
-        match map.iter().position(|v| v.is_none()) {
-            Some(k) => map[k] = Some(i),
-            None => map.push(Some(i)),
-        }
+        if used[i] { continue; }
+        while free < map.len() && map[free].is_some() { free += 1; }
+        if free < map.len() { map[free] = Some(i); } else { map.push(Some(i)); }
     }
     map
 }
@@ -2721,7 +3028,7 @@ fn visible_rows(rc: &win::RECT) -> i32 {
 
 /// Clamps the scroll offset after the result set shrinks.
 fn clamped_scroll(app: &App, rc: &win::RECT) -> i32 {
-    let max = (main_rows(app).len() as i32 - visible_rows(rc)).max(0);
+    let max = (row_count(app) as i32 - visible_rows(rc)).max(0);
     app.scroll_rows.clamp(0, max)
 }
 
@@ -2751,10 +3058,10 @@ fn tile_drop_slot(rc: &win::RECT, x: i32, y: i32) -> usize {
 
 fn row_hit(app: &App, rc: &win::RECT, x: i32, y: i32) -> Option<usize> {
     if main_mode(app) != MainMode::Rows { return None; }
-    let rows = main_rows(app);
+    let n = row_count(app);
     if y < content_top() || y >= content_bottom(rc) { return None; }
     let idx = clamped_scroll(app, rc) + (y - content_top()) / ROW_H;
-    if idx < 0 || (idx as usize) >= rows.len() { return None; }
+    if idx < 0 || (idx as usize) >= n { return None; }
     let _ = x;
     Some(idx as usize)
 }
@@ -2840,15 +3147,24 @@ fn inside(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
 /// `-1` (nothing hovered) contributes nothing.
 fn hover_boxes(app: &App, rc: &win::RECT, tile: i32, row: i32, add: bool) -> Vec<(i32, i32, i32, i32)> {
     let mut boxes = Vec::with_capacity(3);
-    if tile >= 0 && (tile as usize) < app.shortcuts.len() {
-        boxes.push(tile_rect(rc, item_slot(app, tile as usize)));
+    let map = if tile >= 0 || add { Some(slot_map(app)) } else { None };
+    if let Some(ref m) = map {
+        if tile >= 0 && (tile as usize) < app.shortcuts.len() {
+            let slot = m.iter().position(|v| *v == Some(tile as usize)).unwrap_or(tile as usize);
+            boxes.push(tile_rect(rc, slot));
+        }
     }
     if row >= 0 {
         let (top, bottom) = row_rect(row as usize);
         boxes.push((inner_left() - 2, top, inner_right(rc) + 2, bottom));
     }
     if add {
-        if let Some(r) = add_tile_rect(app, rc) { boxes.push(r); }
+        if let Some(ref m) = map {
+            let n = m.len().min(GRID_CELLS);
+            let slot = m.iter().take(n).position(|v| v.is_none())
+                .or_else(|| if m.len() < GRID_CELLS { Some(m.len()) } else { None });
+            if let Some(slot) = slot { boxes.push(tile_rect(rc, slot)); }
+        }
     }
     boxes
 }
@@ -2874,59 +3190,38 @@ fn invalidate_boxes(hwnd: win::HWND, boxes: &[(i32, i32, i32, i32)]) {
 unsafe fn paint_main_buffered(dc: win::HDC, app: &App, rc: &win::RECT) -> bool {
     let w = rc.right.max(1);
     let h = rc.bottom.max(1);
-    let mem = win::CreateCompatibleDC(dc);
-    if mem.is_null() { return false; }
-    let bi = win::BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<win::BITMAPINFOHEADER>() as u32,
-        biWidth: w,
-        biHeight: -h, // top-down: same row order as the painting below
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: 0,
-        biSizeImage: 0,
-        biXPelsPerMeter: 0,
-        biYPelsPerMeter: 0,
-        biClrUsed: 0,
-        biClrImportant: 0,
-    };
-    let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-    let hbm = win::CreateDIBSection(mem, &bi, 0, &mut bits, std::ptr::null_mut(), 0);
-    if hbm.is_null() || bits.is_null() {
-        win::DeleteDC(mem);
-        return false;
-    }
-    let old = win::SelectObject(mem, hbm);
-    paint_main(mem, app);
-    win::GdiFlush();
-    win::BitBlt(dc, 0, 0, w, h, mem, 0, 0, win::SRCCOPY);
-    win::SelectObject(mem, old);
-    win::DeleteObject(hbm);
-    win::DeleteDC(mem);
-    true
+    // Reuse one DIB for the panel's fixed client size. The old code created
+    // and destroyed a compatible DC + DIB section on every WM_PAINT; with a
+    // full repaint per hover that is two GDI allocations per frame for a
+    // buffer of the same dimensions.
+    win::with_panel_surface(dc, w, h, |mem| {
+        paint_main(mem, app);
+        win::GdiFlush();
+        win::BitBlt(dc, 0, 0, w, h, mem, 0, 0, win::SRCCOPY);
+    }).is_some()
 }
 
 unsafe fn fill_box(dc: win::HDC, l: i32, t: i32, r: i32, b: i32, color: u32) {
     if r <= l || b <= t { return; }
-    let br = win::CreateSolidBrush(color);
+    let br = win::solid_brush(color);
     let rc = win::RECT { left: l, top: t, right: r, bottom: b };
     win::FillRect(dc, &rc, br);
-    win::DeleteObject(br);
 }
 
 unsafe fn round_box(dc: win::HDC, l: i32, t: i32, r: i32, b: i32, rad: i32,
                     fill: u32, border: Option<u32>, dash: bool) {
-    let br = win::CreateSolidBrush(fill);
+    let br = win::solid_brush(fill);
     let pen = match border {
-        Some(c) => win::CreatePen(if dash { 1 } else { 0 }, 1, c),
-        None => win::GetStockObject(8), // NULL_PEN
+        Some(c) => if dash { win::dash_pen(c) } else { win::solid_pen(c) },
+        None => win::GetStockObject(8), // NULL_PEN, stock object: never delete
     };
     let old_b = win::SelectObject(dc, br);
     let old_p = win::SelectObject(dc, pen);
     win::RoundRect(dc, l, t, r, b, rad, rad);
     win::SelectObject(dc, old_p);
     win::SelectObject(dc, old_b);
-    win::DeleteObject(br);
-    if border.is_some() { win::DeleteObject(pen); }
+    // Brushes and pens are process-wide caches now; deleting them here would
+    // leave the next paint selecting freed handles.
 }
 
 /// Shortcut tile: 48px icon on a rounded hover plate, name below, both
@@ -3055,14 +3350,13 @@ unsafe fn paint_main(dc: win::HDC, app: &App) {
     match &app.logo {
         Some(img) => img.blend_onto(dc, logo_x, logo_y),
         None => {
-            let f = win::make_font(16, true);
+            let f = win::font(16, true);
             let old_f = win::SelectObject(dc, f);
             win::SetBkMode(dc, win::TRANSPARENT);
             win::SetTextColor(dc, win::rgb(0x0F, 0x6C, 0xBD));
             let w = win::wide("T");
             win::TextOutW(dc, logo_x + 9, logo_y + 6, w.as_ptr(), 1);
             win::SelectObject(dc, old_f);
-            win::DeleteObject(f);
         }
     }
     fill_box(dc, left + 44, st + 13, left + 45, st + SEARCH_H - 13, win::rgb(0xE8, 0xE8, 0xE8));
@@ -3070,6 +3364,31 @@ unsafe fn paint_main(dc: win::HDC, app: &App) {
     // The query itself is not painted here: the field is an EDIT control
     // clipped out of this blit (WS_CLIPCHILDREN), so it draws its own text,
     // caret, selection and placeholder.
+
+    // ---- sort strip, only while the result list is showing ---------------
+    if mode == MainMode::Rows {
+        let sf = win::font(11, false);
+        let old_sf = win::SelectObject(dc, sf);
+        win::SetBkMode(dc, win::TRANSPARENT);
+        for (i, r) in sort_item_rects(&rc).iter().enumerate() {
+            let active = app.settings.search_sort_key as usize == i;
+            win::SetTextColor(dc, if active || app.hover_sort == i as i32 {
+                win::rgb(0x0F, 0x6C, 0xBD)
+            } else {
+                win::rgb(0x6B, 0x6B, 0x6B)
+            });
+            let arrow = if active {
+                if app.settings.search_sort_ascending != 0 { " ▲" } else { " ▼" }
+            } else { "" };
+            let label = win::wide(&format!("{}{}", SORT_LABELS[i], arrow));
+            let mut trc = win::RECT { left: r.0, top: r.1, right: r.2, bottom: r.3 };
+            // Match each column's own alignment so the label sits over its values.
+            let align = if i == 1 { win::DT_CENTER } else { 0 };
+            win::DrawTextW(dc, label.as_ptr(), (label.len() - 1) as i32, &mut trc,
+                win::DT_SINGLELINE | win::DT_VCENTER | align);
+        }
+        win::SelectObject(dc, old_sf);
+    }
 
     // ---- footer ----------------------------------------------------------
     let bottom = footer_baseline(&rc);
@@ -3079,7 +3398,7 @@ unsafe fn paint_main(dc: win::HDC, app: &App) {
     round_box(dc, gear_l, gear_t, gear_l + gear, gear_t + gear, 6,
         win::rgb(0xF2, 0xF5, 0xF9), Some(win::rgb(0xE3, 0xE3, 0xE3)), false);
     {
-        let f = win::make_font(15, false);
+        let f = win::font(15, false);
         let old_f = win::SelectObject(dc, f);
         win::SetBkMode(dc, win::TRANSPARENT);
         win::SetTextColor(dc, win::rgb(0x6B, 0x6B, 0x6B));
@@ -3087,13 +3406,12 @@ unsafe fn paint_main(dc: win::HDC, app: &App) {
         let g = win::wide("\u{2699}");
         win::DrawTextW(dc, g.as_ptr(), 1, &mut grc, win::DT_CENTER | win::DT_VCENTER | win::DT_SINGLELINE);
         win::SelectObject(dc, old_f);
-        win::DeleteObject(f);
     }
     // The add control is no longer a footer button: it lives in a grid cell
     // (see paint_add_tile), so the footer holds only the gear and the status
     // line.
 
-    let status_font = win::make_font(11, false);
+    let status_font = win::font(11, false);
     let old_s = win::SelectObject(dc, status_font);
     win::SetBkMode(dc, win::TRANSPARENT);
     win::SetTextColor(dc, win::rgb(0x9A, 0x9A, 0x9A));
@@ -3111,13 +3429,12 @@ unsafe fn paint_main(dc: win::HDC, app: &App) {
     win::DrawTextW(dc, sw.as_ptr(), (sw.len() - 1) as i32, &mut src,
         win::DT_SINGLELINE | win::DT_VCENTER | win::DT_END_ELLIPSIS | win::DT_NOCLIP);
     win::SelectObject(dc, old_s);
-    win::DeleteObject(status_font);
 
     // ---- content ---------------------------------------------------------
     let content_floor = grid_bottom(&rc);
     match mode {
         MainMode::Dx => {
-            let f = win::make_font(28, true);
+            let f = win::font(28, true);
             let old_f = win::SelectObject(dc, f);
             win::SetBkMode(dc, win::TRANSPARENT);
             win::SetTextColor(dc, win::rgb(0x0F, 0x6C, 0xBD));
@@ -3126,8 +3443,7 @@ unsafe fn paint_main(dc: win::HDC, app: &App) {
             win::DrawTextW(dc, d.as_ptr(), (d.len() - 1) as i32, &mut drc,
                 win::DT_CENTER | win::DT_SINGLELINE | win::DT_VCENTER | win::DT_NOCLIP);
             win::SelectObject(dc, old_f);
-            win::DeleteObject(f);
-            let f2 = win::make_font(12, false);
+            let f2 = win::font(12, false);
             let old_f2 = win::SelectObject(dc, f2);
             win::SetTextColor(dc, win::rgb(0x9A, 0x9A, 0x9A));
             let mut trc = win::RECT { left: left, top: content_top() + 96, right: right, bottom: content_top() + 120 };
@@ -3135,12 +3451,11 @@ unsafe fn paint_main(dc: win::HDC, app: &App) {
             win::DrawTextW(dc, tip.as_ptr(), (tip.len() - 1) as i32, &mut trc,
                 win::DT_CENTER | win::DT_SINGLELINE);
             win::SelectObject(dc, old_f2);
-            win::DeleteObject(f2);
         }
         MainMode::Rows => {
             let rows = main_rows(app);
             if rows.is_empty() {
-                let f = win::make_font(12, false);
+                let f = win::font(12, false);
                 let old_f = win::SelectObject(dc, f);
                 win::SetBkMode(dc, win::TRANSPARENT);
                 win::SetTextColor(dc, win::rgb(0x9A, 0x9A, 0x9A));
@@ -3154,35 +3469,54 @@ unsafe fn paint_main(dc: win::HDC, app: &App) {
                 let w = win::wide(&msg);
                 win::TextOutW(dc, left + 4, content_top() + 12, w.as_ptr(), (w.len() - 1) as i32);
                 win::SelectObject(dc, old_f);
-                win::DeleteObject(f);
             }
-            let name_f = win::make_font(13, false);
-            let sub_f = win::make_font(11, false);
+            let name_f = win::font(13, false);
+            let sub_f = win::font(11, false);
+            let meta_f = win::font(10, false);
+            // Same columns as the sort strip above; the name and folder keep
+            // the rest and ellipsise instead of running underneath them.
+            let cols = row_columns(&rc);
+            let text_right = cols[0].1;
             let scroll = clamped_scroll(app, &rc) as usize;
             let mut y = content_top();
-            for (i, (_, title, sub)) in rows.iter().enumerate().skip(scroll) {
+            for (i, (rk, title, sub, blank_kind, blank_modified)) in rows.iter().enumerate().skip(scroll) {
                 if y + ROW_H > content_floor { break; }
+                let (kind, modified): (&str, &str) = match rk {
+                    RowKind::File(h) => match app.search_hits.get(*h) {
+                        Some(hit) => (hit.kind(), hit.modified()),
+                        None => ("", ""),
+                    },
+                    RowKind::Shortcut(_) => (blank_kind.as_str(), blank_modified.as_str()),
+                };
                 if app.hover_row == i as i32 {
                     round_box(dc, left, y, right, y + ROW_H, 4, win::rgb(0xE3, 0xEE, 0xFB), None, false);
                 }
                 let old_f = win::SelectObject(dc, name_f);
                 win::SetBkMode(dc, win::TRANSPARENT);
                 win::SetTextColor(dc, win::rgb(0x1F, 0x1F, 0x1F));
-                let mut nrc = win::RECT { left: left + 10, top: y + 5, right: right - 10, bottom: y + 22 };
+                let mut nrc = win::RECT { left: cols[0].0, top: y + 5, right: text_right, bottom: y + 22 };
                 let wt = win::wide(title);
                 win::DrawTextW(dc, wt.as_ptr(), (wt.len() - 1) as i32, &mut nrc,
                     win::DT_SINGLELINE | win::DT_VCENTER | win::DT_END_ELLIPSIS | win::DT_NOCLIP);
                 win::SelectObject(dc, sub_f);
                 win::SetTextColor(dc, win::rgb(0x6B, 0x6B, 0x6B));
-                let mut sbrc = win::RECT { left: left + 10, top: y + 24, right: right - 10, bottom: y + 40 };
+                let mut sbrc = win::RECT { left: cols[0].0, top: y + 24, right: text_right, bottom: y + 40 };
                 let ws = win::wide(sub);
                 win::DrawTextW(dc, ws.as_ptr(), (ws.len() - 1) as i32, &mut sbrc,
                     win::DT_SINGLELINE | win::DT_VCENTER | win::DT_END_ELLIPSIS | win::DT_NOCLIP);
+                win::SelectObject(dc, meta_f);
+                win::SetTextColor(dc, win::rgb(0x8A, 0x8A, 0x8A));
+                let mut krc = win::RECT { left: cols[1].0, top: y + 14, right: cols[1].1, bottom: y + 32 };
+                let wk = win::wide(kind);
+                win::DrawTextW(dc, wk.as_ptr(), (wk.len() - 1) as i32, &mut krc,
+                    win::DT_SINGLELINE | win::DT_VCENTER | win::DT_CENTER | win::DT_NOCLIP);
+                let mut mrc = win::RECT { left: cols[2].0, top: y + 14, right: cols[2].1, bottom: y + 32 };
+                let wm = win::wide(modified);
+                win::DrawTextW(dc, wm.as_ptr(), (wm.len() - 1) as i32, &mut mrc,
+                    win::DT_SINGLELINE | win::DT_VCENTER | win::DT_NOCLIP);
                 win::SelectObject(dc, old_f);
                 y += ROW_H;
             }
-            win::DeleteObject(name_f);
-            win::DeleteObject(sub_f);
             let visible = visible_rows(&rc) as usize;
             if rows.len() > visible && visible > 0 {
                 let track_top = content_top();
@@ -3209,14 +3543,13 @@ unsafe fn paint_main(dc: win::HDC, app: &App) {
                 }
             }
             if app.shortcuts.is_empty() {
-                let f = win::make_font(12, false);
+                let f = win::font(12, false);
                 let old_f = win::SelectObject(dc, f);
                 win::SetBkMode(dc, win::TRANSPARENT);
                 win::SetTextColor(dc, win::rgb(0x9A, 0x9A, 0x9A));
                 let w = win::wide("暂无快捷方式，点击格子里的 + 添加");
                 win::TextOutW(dc, left + 4, content_top() + 12, w.as_ptr(), (w.len() - 1) as i32);
                 win::SelectObject(dc, old_f);
-                win::DeleteObject(f);
             }
             // A fixed 32-cell board: slots past the board simply are not drawn
             // (they stay in shortcuts.json and remain searchable).
@@ -3684,7 +4017,7 @@ fn run_capture_smoke(args: &[String]) -> i32 {
             Err(e) => { write_json(&out_path, &format!("{{\"ok\":false,\"error\":\"{}\"}}", escj(&e))); return 1; }
         };
         let cropped = img.crop(Rect::new(0, 0, img.w.min(200), img.h.min(120)));
-        let overlay_ok = Overlay::new(img.clone(), vs, &register(overlay::CLASS_OVERLAY, proc)).is_ok();
+        let overlay_ok = Overlay::new(Arc::new(img.clone()), vs, &register(overlay::CLASS_OVERLAY, proc)).is_ok();
         let bar_ok = ActionBar::new(&register(overlay::CLASS_BAR, proc)).is_ok();
         let toast_ok = Toast::new(&register(overlay::CLASS_TOAST, proc)).is_ok();
         let png_ok = !png_bytes_smoke(&cropped).is_empty();
@@ -3835,6 +4168,27 @@ mod tests {
         // Guards build.rs: if the .rsrc object stops being linked, the taskbar
         // and tray still look right while the file icon goes blank.
         assert!(exe_has_icon_resource(), "PE 里没有 RT_GROUP_ICON，build.rs 的资源对象没链进来");
+    }
+
+    #[test]
+    fn sort_strip_hits_only_its_own_label() {
+        let rc = client();
+        let rects = sort_item_rects(&rc);
+        let cols = row_columns(&rc);
+        for (i, r) in rects.iter().enumerate() {
+            // The whole bug class: a header drifting away from the cells it
+            // sorts. Both sides must read the same geometry.
+            assert_eq!((r.0, r.2), cols[i], "header {} must sit above its own column", i);
+            let cx = (r.0 + r.2) / 2;
+            let cy = (r.1 + r.3) / 2;
+            assert_eq!(sort_hit(&rc, cx, cy), Some(i), "label {}", i);
+        }
+        assert_eq!(sort_hit(&rc, rects[0].0 - 6, (rects[0].1 + rects[0].3) / 2), None);
+        assert_eq!(sort_hit(&rc, rects[0].0 + 4, content_top()), None);
+        for pair in rects.windows(2) {
+            assert!(pair[0].2 < pair[1].0, "sort labels must not overlap");
+        }
+        assert!(sort_bar_rect(&rc).3 < content_top(), "strip must clear the first row");
     }
 
     #[test]
