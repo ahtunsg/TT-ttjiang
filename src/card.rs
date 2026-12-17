@@ -118,7 +118,7 @@ unsafe fn text_center(dc: win::HDC, s: &str, l: i32, t: i32, w: i32, h: i32,
 
 unsafe fn draw_text(dc: win::HDC, s: &str, l: i32, t: i32, r: i32, b: i32, size: i32,
                     bold: bool, color: u32, align: u32) {
-    let f = win::make_font(size, bold);
+    let f = win::font(size, bold);
     let old = win::SelectObject(dc, f);
     win::SetBkMode(dc, win::TRANSPARENT);
     win::SetTextColor(dc, color);
@@ -127,31 +127,27 @@ unsafe fn draw_text(dc: win::HDC, s: &str, l: i32, t: i32, r: i32, b: i32, size:
     win::DrawTextW(dc, wt.as_ptr(), (wt.len() - 1) as i32, &mut rc,
         align | win::DT_VCENTER | win::DT_SINGLELINE | win::DT_NOPREFIX);
     win::SelectObject(dc, old);
-    win::DeleteObject(f);
 }
 
 unsafe fn fill_box(dc: win::HDC, l: i32, t: i32, r: i32, b: i32, color: u32) {
     if r <= l || b <= t { return; }
-    let br = win::CreateSolidBrush(color);
+    let br = win::solid_brush(color);
     let rc = win::RECT { left: l, top: t, right: r, bottom: b };
     win::FillRect(dc, &rc, br);
-    win::DeleteObject(br);
 }
 
 unsafe fn round_box(dc: win::HDC, l: i32, t: i32, r: i32, b: i32, rad: i32,
                     fill: u32, border: Option<u32>) {
-    let br = win::CreateSolidBrush(fill);
+    let br = win::solid_brush(fill);
     let pen = match border {
-        Some(c) => win::CreatePen(0, 1, c),
-        None => win::GetStockObject(8), // NULL_PEN
+        Some(c) => win::solid_pen(c),
+        None => win::GetStockObject(8), // NULL_PEN, stock object: never delete
     };
     let old_b = win::SelectObject(dc, br);
     let old_p = win::SelectObject(dc, pen);
     win::RoundRect(dc, l, t, r, b, rad, rad);
     win::SelectObject(dc, old_p);
     win::SelectObject(dc, old_b);
-    win::DeleteObject(br);
-    if border.is_some() { win::DeleteObject(pen); }
 }
 
 /// Box a caption is drawn into: always the full button rect, never a tighter
