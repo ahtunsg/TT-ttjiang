@@ -4,6 +4,10 @@
 // 4.3: show_toast defaults to false (C# / 4.2 used true). An explicit value
 // in an existing config.json still wins, so upgrading an old install keeps
 // whatever it had until that key is set to false or removed.
+//
+// 4.5: hide_on_blur defaults to true — the panel is a launcher, so leaving it
+// for another window closes it. A missing key means "on", which is why an
+// upgrade needs no migration step.
 
 use std::collections::HashMap;
 
@@ -13,10 +17,9 @@ use crate::win;
 pub struct Config {
     pub hotkey: String,
     pub save_dir: String,
-    pub ocr_language: String,
-    pub image_format: String,
-    pub ocr_engine: String,
     pub show_toast: bool,
+    /// Close the panel as soon as the user moves to another window.
+    pub hide_on_blur: bool,
     pub recent_language: String,
 }
 
@@ -25,11 +28,9 @@ impl Default for Config {
         Config {
             hotkey: "Ctrl+1".into(),
             save_dir: String::new(),
-            ocr_language: String::new(),
-            image_format: "png".into(),
-            ocr_engine: "auto".into(),
             // 默认不显示「文字已复制到剪贴板（N 行）」这类操作提示。
             show_toast: false,
+            hide_on_blur: true,
             recent_language: String::new(),
         }
     }
@@ -49,20 +50,18 @@ impl Config {
         let map = parse_object(&text);
         if let Some(v) = map.get("hotkey").and_then(as_str) { c.hotkey = v; }
         if let Some(v) = map.get("save_dir").and_then(as_str) { c.save_dir = v; }
-        if let Some(v) = map.get("ocr_language").and_then(as_str) { c.ocr_language = v; }
-        if let Some(v) = map.get("image_format").and_then(as_str) { c.image_format = v; }
-        if let Some(v) = map.get("ocr_engine").and_then(as_str) { c.ocr_engine = v; }
         if let Some(v) = map.get("recent_language").and_then(as_str) { c.recent_language = v; }
         if let Some(v) = map.get("show_toast").and_then(as_bool) { c.show_toast = v; }
+        if let Some(v) = map.get("hide_on_blur").and_then(as_bool) { c.hide_on_blur = v; }
         c
     }
 
     pub fn save(&self) {
         let s = format!(
-            "{{\n  \"hotkey\": \"{}\",\n  \"save_dir\": \"{}\",\n  \"ocr_language\": \"{}\",\n  \"image_format\": \"{}\",\n  \"ocr_engine\": \"{}\",\n  \"show_toast\": {},\n  \"recent_language\": \"{}\"\n}}\n",
-            esc(&self.hotkey), esc(&self.save_dir), esc(&self.ocr_language),
-            esc(&self.image_format), esc(&self.ocr_engine),
+            "{{\n  \"hotkey\": \"{}\",\n  \"save_dir\": \"{}\",\n  \"show_toast\": {},\n  \"hide_on_blur\": {},\n  \"recent_language\": \"{}\"\n}}\n",
+            esc(&self.hotkey), esc(&self.save_dir),
             if self.show_toast { "true" } else { "false" },
+            if self.hide_on_blur { "true" } else { "false" },
             esc(&self.recent_language),
         );
         let path = Config::path();
@@ -246,4 +245,26 @@ fn parse_object(text: &str) -> HashMap<String, JVal> {
         if p.i < p.b.len() && p.b[p.i] == b',' { p.i += 1; } else { break; }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hide_on_blur_defaults_to_on() {
+        // Upgrades have no hide_on_blur key in config.json; the launcher is a
+        // panel, so the safe default is to put it away when the user leaves.
+        assert!(Config::default().hide_on_blur);
+        let old = parse_object("{\"hotkey\": \"Ctrl+1\"}");
+        assert_eq!(old.get("hide_on_blur").and_then(as_bool), None);
+    }
+
+    #[test]
+    fn explicit_hide_on_blur_off_is_honoured() {
+        let map = parse_object("{\"show_toast\": false, \"hide_on_blur\": false}");
+        assert_eq!(map.get("hide_on_blur").and_then(as_bool), Some(false));
+        let map = parse_object("{\"hide_on_blur\": true}");
+        assert_eq!(map.get("hide_on_blur").and_then(as_bool), Some(true));
+    }
 }
