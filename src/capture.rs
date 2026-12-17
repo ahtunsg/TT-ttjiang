@@ -137,6 +137,9 @@ pub fn save_png(img: &Image, dir: &str) -> Result<String, String> {    if let Er
     }
     let name = format!("TTJiang_{}.png", stamp());
     let path = format!("{}\\{}", dir, name);
+    if crate::image::save_png_file(img, &path) {
+        return Ok(name);
+    }
     let bytes = png_bytes(img);
     std::fs::write(&path, &bytes).map_err(|e| format!("保存 PNG 失败：{}", e))?;
     Ok(name)
@@ -146,6 +149,9 @@ pub fn save_png(img: &Image, dir: &str) -> Result<String, String> {    if let Er
 /// real main window off-screen so the layout can be reviewed without an
 /// interactive desktop.
 pub fn save_png_as(img: &Image, path: &str) -> Result<(), String> {
+    if crate::image::save_png_file(img, path) {
+        return Ok(());
+    }
     let bytes = png_bytes(img);
     std::fs::write(path, &bytes).map_err(|e| format!("保存 PNG 失败：{}", e))
 }
