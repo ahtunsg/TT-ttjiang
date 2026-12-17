@@ -20,6 +20,7 @@
 //   "clear" area can never be a transparent source over the dim layer.
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use crate::image::Image;
 use crate::types::Rect;
@@ -58,9 +59,7 @@ pub struct Overlay {
     pub w: i32,
     pub h: i32,
     pub vs: Rect,
-    pub screen: Image,
-    pub dim_bg: Vec<u8>,
-    pub frame: Vec<u8>,
+    pub screen: Arc<Image>,
     pub dragging: bool,
     pub start: (i32, i32),
     pub rect: Rect,
@@ -69,7 +68,7 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn new(screen: Image, vs: Rect, class: &[u16]) -> Result<Overlay, String> {
+    pub fn new(screen: Arc<Image>, vs: Rect, class: &[u16]) -> Result<Overlay, String> {
         let w = screen.w;
         let h = screen.h;
         unsafe {
@@ -105,17 +104,19 @@ impl Overlay {
                 return Err(format!("创建遮罩窗口失败 err={}", win::GetLastError()));
             }
             let len = (w as usize) * (h as usize) * 4;
-            let mut dim_bg = vec![0u8; len];
-            for i in 0..(w as usize) * (h as usize) {
-                let p = i * 4;
-                dim_bg[p] = blend(DIM_B, screen.data[p]);         // B
-                dim_bg[p + 1] = blend(DIM_G, screen.data[p + 1]); // G
-                dim_bg[p + 2] = blend(DIM_R, screen.data[p + 2]); // R
-                dim_bg[p + 3] = 0xFF;                             // opaque
+            // The DIB is the only full-screen canvas: it holds the dimmed
+            // backdrop plus the current selection, so there is no second
+            // frame buffer to copy from on every drag step.
+            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, len);
+            for p in (0..len).step_by(4) {
+                dst[p] = blend(DIM_B, screen.data[p]);         // B
+                dst[p + 1] = blend(DIM_G, screen.data[p + 1]); // G
+                dst[p + 2] = blend(DIM_R, screen.data[p + 2]); // R
+                dst[p + 3] = 0xFF;                             // opaque
             }
             let mut ov = Overlay {
                 hwnd, mem_dc, hbm, old_bm, bits: bits as *mut u8, w, h, vs,
-                screen, dim_bg: dim_bg.clone(), frame: dim_bg,
+                screen,
                 dragging: false, start: (0, 0), rect: Rect::new(0, 0, 0, 0),
                 has_rect: false, last_draw: 0,
             };
@@ -141,24 +142,39 @@ impl Overlay {
         }
     }
 
-    /// Full-frame rebuild. Called on every mouse move (16 ms throttle in app).
+    /// Repaint only the previous selection (restored to the dimmed backdrop)
+    /// and the new one directly in the DIB. Called on every mouse move
+    /// (16 ms throttle in app).
     pub fn redraw(&mut self) {
-        self.frame.copy_from_slice(&self.dim_bg);
-        if self.has_rect && self.rect.w > 1 && self.rect.h > 1 {
+        let len = (self.w as usize) * (self.h as usize) * 4;
+        let bits = unsafe { std::slice::from_raw_parts_mut(self.bits, len) };
+        let old = if self.has_rect && self.rect.w > 1 && self.rect.h > 1 {
             let r = self.rect.clamp(self.w, self.h);
-            if !r.is_empty() {
-                for y in r.y..r.bottom() {
-                    let s = ((y * self.w + r.x) * 4) as usize;
-                    let d = s;
-                    let n = (r.w * 4) as usize;
-                    self.frame[d..d + n].copy_from_slice(&self.screen.data[s..s + n]);
+            if r.is_empty() { None } else { Some(r) }
+        } else { None };
+        if let Some(r) = old {
+            // The border and corner grips extend up to 4 px outside the rect.
+            let rr = Rect::new(r.x - 4, r.y - 4, r.w + 8, r.h + 8).clamp(self.w, self.h);
+            for y in rr.y..rr.bottom() {
+                let mut p = ((y * self.w + rr.x) * 4) as usize;
+                for _ in rr.x..rr.right() {
+                    bits[p] = blend(DIM_B, self.screen.data[p]);
+                    bits[p + 1] = blend(DIM_G, self.screen.data[p + 1]);
+                    bits[p + 2] = blend(DIM_R, self.screen.data[p + 2]);
+                    bits[p + 3] = 0xFF;
+                    p += 4;
                 }
-                draw_border(&mut self.frame, self.w, self.h, r);
             }
         }
+        if let Some(r) = old {
+            for y in r.y..r.bottom() {
+                let s = ((y * self.w + r.x) * 4) as usize;
+                let n = (r.w * 4) as usize;
+                bits[s..s + n].copy_from_slice(&self.screen.data[s..s + n]);
+            }
+            draw_border(bits, self.w, self.h, r);
+        }
         unsafe {
-            let len = (self.w as usize) * (self.h as usize) * 4;
-            std::ptr::copy_nonoverlapping(self.frame.as_ptr(), self.bits, len);
             // Full invalidation + synchronous paint. This is the key change:
             // no partial dirty rect, no layered-surface recomposition.
             win::InvalidateRect(self.hwnd, std::ptr::null(), 0);
@@ -183,9 +199,8 @@ impl Overlay {
                 let lx = self.rect.x.max(0);
                 let ly = (self.rect.y - 26).max(2);
                 let rc = win::RECT { left: lx, top: ly, right: lx + lw, bottom: ly + 21 };
-                let brush = win::CreateSolidBrush(win::rgb(17, 24, 39));
+                let brush = win::solid_brush(win::rgb(17, 24, 39));
                 win::FillRect(dc, &rc, brush);
-                win::DeleteObject(brush);
                 win::SetTextColor(dc, win::rgb(249, 250, 251));
                 let t = win::wide(&label);
                 let mut trc = rc;
@@ -341,12 +356,12 @@ impl ActionBar {
 
     pub fn paint(&self, dc: win::HDC) {
         unsafe {
-            let bg = win::CreateSolidBrush(win::rgb(17, 24, 39));
-            let frame = win::CreatePen(0, 1, win::rgb(70, 75, 85));
+            let bg = win::solid_brush(win::rgb(17, 24, 39));
+            let frame = win::solid_pen(win::rgb(70, 75, 85));
             let old_b = win::SelectObject(dc, bg);
             let old_p = win::SelectObject(dc, frame);
             win::RoundRect(dc, 0, 0, self.w, self.h, 8, 8);
-            let accent = win::CreateSolidBrush(win::rgb(59, 130, 246));
+            let accent = win::solid_brush(win::rgb(59, 130, 246));
             let pen_w = win::CreatePen(0, 2, win::rgb(249, 250, 251));
             let mut old_pen: win::HGDIOBJ = std::ptr::null_mut();
             for i in 0..4 {
@@ -373,9 +388,6 @@ impl ActionBar {
             win::SelectObject(dc, old_f);
             win::SelectObject(dc, old_p);
             win::SelectObject(dc, old_b);
-            win::DeleteObject(bg);
-            win::DeleteObject(frame);
-            win::DeleteObject(accent);
             win::DeleteObject(pen_w);
         }
     }
@@ -481,15 +493,13 @@ impl Toast {
 
     pub fn paint(&self, dc: win::HDC) {
         unsafe {
-            let bg = win::CreateSolidBrush(win::rgb(17, 24, 39));
+            let bg = win::solid_brush(win::rgb(17, 24, 39));
             let rc = win::RECT { left: 0, top: 0, right: 470, bottom: 46 };
             win::FillRect(dc, &rc, bg);
-            win::DeleteObject(bg);
             let color = if self.ok { win::rgb(52, 211, 153) } else { win::rgb(248, 113, 113) };
-            let bar = win::CreateSolidBrush(color);
+            let bar = win::solid_brush(color);
             let strip = win::RECT { left: 0, top: 0, right: 3, bottom: 46 };
             win::FillRect(dc, &strip, bar);
-            win::DeleteObject(bar);
             let font = win::font(13, false);
             let old = win::SelectObject(dc, font);
             win::SetBkMode(dc, win::TRANSPARENT);
